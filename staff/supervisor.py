@@ -116,6 +116,24 @@ class Supervisor:
             self.enqueue(w, f"心跳自查（已闲置 {idle / 60:.0f} 分钟）", 1)
 
     # ---- 主循环 ---------------------------------------------------
+    def catch_up(self) -> int:
+        """开机补跑：上次失败/退出留下的未读消息不会自己触发唤醒
+        （dispatch 只认新到的消息），这里主动把有积压的员工排一次队。"""
+        n = 0
+        for name in roles.list_names():
+            r = roles.load(name)
+            if r is None or not r.auto_start or r.wake_on == "off":
+                continue
+            backlog = [m for m in bus.since(self.room, bus.get_cursor(self.room, name))
+                       if m.sender != name and m.kind == "msg"]
+            if backlog:
+                self.enqueue(name, f"开机补跑（{len(backlog)} 条未读）", 1)
+                n += 1
+        if n:
+            bus.post(self.room, "系统",
+                     f"发现 {n} 个员工有未读积压，已自动补跑（不用重发指令）。", "sys")
+        return n
+
     def run(self, once: bool = False) -> None:
         stale = bus.reap_stale_turns()
         if stale:
@@ -127,6 +145,7 @@ class Supervisor:
             bus.post(self.room, "系统",
                      f"调度器上线：房间 {self.room}，员工 {', '.join(roles.list_names())}，"
                      f"并发 {config.MAX_CONCURRENCY}，接力上限 {config.MAX_CHAIN} 层。", "sys")
+        self.catch_up()
         while not self.stop.is_set():
             self.dispatch()
             self._due_retries()
