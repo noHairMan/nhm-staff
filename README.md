@@ -22,12 +22,20 @@ work/           员工实际干活的目录（产物在这里，界面右侧能�
 ## 跑起来
 
 ```bash
-# 0) 依赖：Python 3.14+（uv pip install -e . 或装 fastapi/uvicorn）、Node + claude CLI
-# 1) 网关凭证放 .env：ANTHROPIC_BASE_URL / ANTHROPIC_AUTH_TOKEN（见 .env.example）
+python -m staff.cli up        # 一条命令起全部：调度器 + API + 前端
+```
 
+打开 http://localhost:5173 （接口文档 http://127.0.0.1:8765/api/docs）。Ctrl+C 一起停。
+
+`up` 需要 `frontend/node_modules` 已安装：`cd frontend && npm install`。找不到 node 或未装依赖时
+只会跳过前端，后端照常可用。
+
+要分开跑（比如只调试后端）：
+
+```bash
 python -m staff.cli api --port 8765      # 后端：JSON API + SSE
-python -m staff.cli start                # 调度器：群聊大脑（另开一个终端）
-cd frontend && npm install && npm run dev  # 前端：http://localhost:5173
+python -m staff.cli start                # 调度器：群聊大脑（另开终端）
+cd frontend && npm run dev               # 前端：http://localhost:5173
 ```
 
 只想试一轮接力：`python -m staff.cli start --once`。看群聊：`python -m staff.cli tail`。
