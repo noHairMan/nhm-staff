@@ -14,6 +14,7 @@ import argparse
 import os
 import subprocess
 import sys
+from pathlib import Path
 
 from . import bus, config, roles
 
@@ -33,6 +34,103 @@ def cmd_api(a: argparse.Namespace) -> int:
     return 0
 
 
+def _node_paths() -> tuple[str | None, str | None]:
+    """返回 (node 可执行文件路径, node_modules 里的 vite 入口)。
+
+    不用 npm.cmd：Windows 下 CreateProcess 无法直接跑批处理（要 cmd /c 包装），
+    直接拿 node.exe 跑 vite 的 bin 脚本最稳，也顺带绕开 npm 的包装层。
+    """
+    from shutil import which
+
+    node = which("node") or which("node.exe")
+    if not node:
+        exe = "node.exe" if os.name == "nt" else "node"
+        for d in (r"C:\Users\nhm\.local\nodejs", os.path.expanduser("~/nodejs/bin"),
+                  "/usr/local/bin"):
+            if os.path.isfile(os.path.join(d, exe)):
+                node = os.path.join(d, exe)
+                break
+    vite = None
+    for cand in ("node_modules/vite/bin/vite.js",
+                 "node_modules/.bin/vite", "node_modules/.bin/vite.js"):
+        p = config.ROOT / "frontend" / Path(cand)
+        if p.is_file():
+            vite = str(p)
+            break
+    return node, vite
+
+
+def _spawn(cmd: list[str], cwd: Path, log, env: dict[str, str] | None = None) -> subprocess.Popen:
+    return subprocess.Popen(cmd, cwd=str(cwd), env=env or dict(os.environ),
+                            stdout=log, stderr=subprocess.STDOUT)
+
+
+def cmd_up(a: argparse.Namespace) -> int:
+    """一键起全部：调度器 + FastAPI（同一进程）+ 前端 vite。Ctrl+C 全收。
+
+    调度器和 API 合在一个进程里跑（API 线程内嵌 supervisor 主循环），
+    共用同一份 SQLite，起停都省事。
+    """
+    import threading
+
+    config.ensure_dirs()
+    logs = config.LOG_DIR / "up"
+    logs.mkdir(parents=True, exist_ok=True)
+    procs: list[subprocess.Popen] = []
+    stop = threading.Event()
+
+    from . import supervisor
+    sup = supervisor.Supervisor()
+    th = threading.Thread(target=sup.run, daemon=True, name="supervisor")
+    th.start()
+    print("✓ 调度器已启动（心跳/接力/补跑工作中）")
+
+    import uvicorn
+
+    uconf = uvicorn.Config("staff.api:app", host=config.HOST, port=config.PORT,
+                           log_level="warning")
+    server = uvicorn.Server(uconf)
+    th2 = threading.Thread(target=server.run, daemon=True, name="api")
+    th2.start()
+    print(f"✓ FastAPI: http://{config.HOST}:{config.PORT}  (接口文档 /api/docs)")
+
+    fe = config.ROOT / "frontend"
+    vite = None
+    if fe.is_dir() and not a.no_front:
+        node, vite_bin = _node_paths()
+        if not node or not vite_bin:
+            print("· 找不到 node 或 frontend/node_modules（先 cd frontend && npm install），"
+                  "跳过前端；后端照常运行")
+        else:
+            try:
+                vf = open(logs / "vite.log", "w", encoding="utf-8")
+                vite = _spawn([node, vite_bin], fe, vf)
+                procs.append(vite)
+                print("✓ 前端启动中 → http://localhost:5173  (日志 .staff/logs/up/vite.log)")
+            except OSError as e:      # 起前端失败不该连带拖垮调度器与 API
+                print(f"· 前端启动失败：{e}；后端照常运行")
+                vite = None
+    else:
+        print("· 未起前端（frontend/ 缺失或 --no-front）；后端 API 仍可用")
+
+    print("\n全部就绪。Ctrl+C 退出（会一并收掉前端）。\n")
+    try:
+        while not stop.is_set():
+            if vite and vite.poll() is not None:
+                print("前端进程退出，详见 .staff/logs/up/vite.log（后端与调度器继续运行）")
+                procs.remove(vite)
+                vite = None
+            stop.wait(2)
+    except KeyboardInterrupt:
+        print("\n正在停止……")
+    finally:
+        sup.stop.set()
+        server.should_exit = True
+        for p in procs:
+            p.terminate()
+    return 0
+
+
 def cmd_dev(a: argparse.Namespace) -> int:
     """后端 uvicorn --reload + 前端 vite dev，Ctrl+C 一起收掉。"""
     config.ensure_dirs()
@@ -45,8 +143,11 @@ def cmd_dev(a: argparse.Namespace) -> int:
             cwd=str(config.ROOT), env=env))
     fe = config.ROOT / "frontend"
     if fe.is_dir() and not a.no_front:
-        npm = "npm.cmd" if os.name == "nt" else "npm"
-        procs.append(subprocess.Popen([npm, "run", "dev"], cwd=str(fe), env=env))
+        node, vite_bin = _node_paths()
+        if node and vite_bin:
+            procs.append(subprocess.Popen([node, vite_bin], cwd=str(fe), env=env))
+        else:
+            print("· 跳过前端（找不到 node 或 frontend/node_modules）", file=sys.stderr)
     if not procs:
         print("没有可启动的东西（--api / frontend 目录）。", file=sys.stderr)
         return 2
@@ -122,7 +223,11 @@ def build_parser() -> argparse.ArgumentParser:
     p = argparse.ArgumentParser(prog="staff", description="nhm-staff AI 员工群聊")
     sub = p.add_subparsers(dest="cmd", required=True)
 
-    s = sub.add_parser("start", help="启动调度器（群聊大脑，不提供服务）")
+    s = sub.add_parser("up", help="一键起全部：调度器 + API + 前端（推荐）")
+    s.add_argument("--no-front", action="store_true", help="不起前端")
+    s.set_defaults(fn=cmd_up)
+
+    s = sub.add_parser("start", help="只启动调度器（群聊大脑，不提供服务）")
     s.add_argument("--once", action="store_true", help="处理完队列即退出（测试用）")
     s.set_defaults(fn=cmd_start)
 
