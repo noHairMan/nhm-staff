@@ -117,6 +117,9 @@ class Supervisor:
 
     # ---- 主循环 ---------------------------------------------------
     def run(self, once: bool = False) -> None:
+        stale = bus.reap_stale_turns()
+        if stale:
+            bus.post(self.room, "系统", f"已回收 {stale} 个上一次异常退出留下的轮次。", "sys")
         if not roles.list_names():
             bus.post(self.room, "系统",
                      "还没有任何角色包。跑 `python -m staff.cli add 角色名` 或打开网页新增。", "sys")

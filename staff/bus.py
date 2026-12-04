@@ -204,6 +204,18 @@ def running_turns() -> list[dict]:
     return [dict(r) for r in rows]
 
 
+def reap_stale_turns() -> int:
+    """把上一代调度器被杀时留下的 running 轮次收尾，否则界面永远显示「思考中」。"""
+    with _LOCK:
+        c = db()
+        rows = c.execute("SELECT id FROM turns WHERE state='running'").fetchall()
+        for r in rows:
+            c.execute("UPDATE turns SET state='failed', error=?, ended_at=? WHERE id=?",
+                      ("调度器重启，该轮次已成为孤儿", now_iso(), r["id"]))
+        c.commit()
+    return len(rows)
+
+
 def recent_turns(limit: int = 50) -> list[dict]:
     with _LOCK:
         rows = db().execute("SELECT * FROM turns ORDER BY started_at DESC LIMIT ?", (limit,)).fetchall()

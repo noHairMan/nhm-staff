@@ -32,7 +32,7 @@ class SayBody(BaseModel):
 
 
 class RoleBody(BaseModel):
-    prompt: str = ""
+    prompt: str | None = None          # 允许部分更新：没传的字段保持原值
     model: str | None = None
     effort: str | None = None
     permission_mode: str | None = None

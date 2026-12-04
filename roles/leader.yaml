@@ -1,5 +1,5 @@
 name: leader
-model: Fast
+model: Efficient
 effort: medium
 permission_mode: acceptEdits
 wake_on: "*"

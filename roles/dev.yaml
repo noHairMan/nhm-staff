@@ -1,8 +1,8 @@
 name: dev
-model: Fast
+model: Efficient
 effort: medium
 permission_mode: acceptEdits
-wake_on: "@me"
+wake_on: @me
 auto_start: true
 allowed_tools:
   - Read

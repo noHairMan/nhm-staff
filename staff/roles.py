@@ -123,12 +123,14 @@ def from_dict(name: str, d: dict) -> Role:
 
 
 def to_yaml(role: Role) -> str:
+    # wake_on 的值可能是 '*'，YAML 里裸 * 是别名起始，必须加引号
+    wake = f'"{role.wake_on}"' if role.wake_on in ("*", "") else role.wake_on
     lines = [
         f"name: {role.name}",
         f"model: {role.model}",
         f"effort: {role.effort}",
         f"permission_mode: {role.permission_mode}",
-        f"wake_on: {role.wake_on}",
+        f"wake_on: {wake}",
         f"auto_start: {'true' if role.auto_start else 'false'}",
     ]
     if role.allowed_tools:
