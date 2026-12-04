@@ -16,6 +16,7 @@ export interface Message {
   body: string
   meta: Meta
   ts: string
+  seq: number
 }
 
 export interface Role {
@@ -46,6 +47,18 @@ export interface Turn {
   ended_at: string
 }
 
+export interface Member {
+  name: string
+  status: 'working' | 'queued' | 'cooldown' | 'waiting' | 'idle' | 'offline' | 'unknown'
+  raw_state: string
+  detail: string
+  read_seq: number
+  unread: number
+  has_cursor: boolean
+  last_spoke: string
+  first_unread_ts: string
+}
+
 export interface Status {
   room: string
   concurrency: number
@@ -53,10 +66,12 @@ export interface Status {
   heartbeat_min: number
   turn_timeout: number
   work_dir: string
-  roles: Pick<Role, 'name' | 'model' | 'wake_on' | 'auto_start'>[]
+  members: Member[]
+  supervisor_live: boolean
+  supervisor_age: number | null
+  latest_seq: number
   running: Turn[]
   totals: { turns: number; cost_usd: number; messages: number }
-  cursors: Record<string, string>
 }
 
 export interface WorkFile {

@@ -50,14 +50,18 @@ class Supervisor:
                 return
             self.queued.add(who)
         self.pending.put((who, trigger, chain))
+        bus.set_member_state(self.room, who, "queued", trigger)
 
     def _due_retries(self) -> None:
         """到点的失败重试重新入队（429 冷却结束后补跑，不丢消息也不热循环）。"""
         now = time.time()
         for who, (at, trigger, chain) in list(self.retry_at.items()):
-            if now >= at:
-                del self.retry_at[who]
-                self.enqueue(who, trigger, chain)
+            left = int(at - now)
+            if left > 0:
+                bus.set_member_state(self.room, who, "retrying", f"退避冷却 {left}s · {trigger}")
+                continue
+            del self.retry_at[who]
+            self.enqueue(who, trigger, chain)
 
     # ---- 把新消息翻译成唤醒动作 ----------------------------------
     def dispatch(self) -> int:
@@ -147,6 +151,7 @@ class Supervisor:
                      f"并发 {config.MAX_CONCURRENCY}，接力上限 {config.MAX_CHAIN} 层。", "sys")
         self.catch_up()
         while not self.stop.is_set():
+            bus.beat()
             self.dispatch()
             self._due_retries()
             self.heartbeat()
@@ -170,6 +175,7 @@ class Supervisor:
             self.pool.shutdown(wait=True, cancel_futures=False)
 
     def _run_one(self, who: str, trigger: str, chain: int) -> None:
+        bus.set_member_state(self.room, who, "running", trigger)
         try:
             role = roles.load(who)
             if role is None:
@@ -185,6 +191,10 @@ class Supervisor:
                 cooldown = _parse_retry_after(res.get("error", ""))
                 with self.lock:
                     self.retry_at[who] = (time.time() + cooldown, trigger, chain)
+                bus.set_member_state(self.room, who, "retrying",
+                                     f"{cooldown:.0f}s 后重试 · {(res.get('error') or '')[:60]}")
+            else:
+                bus.set_member_state(self.room, who, "idle", res["state"])
         except Exception as e:  # 编排层兜底：一个员工炸掉不该拖死整个群聊
             bus.post(self.room, "系统", f"{who} 轮次异常：{type(e).__name__}: {e}", "error")
         finally:

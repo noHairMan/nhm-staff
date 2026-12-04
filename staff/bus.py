@@ -52,9 +52,18 @@ CREATE TABLE IF NOT EXISTS meta (
   key   TEXT PRIMARY KEY,
   value TEXT NOT NULL
 );
+
+CREATE TABLE IF NOT EXISTS queue_state (
+  room     TEXT NOT NULL,
+  who      TEXT NOT NULL,
+  state    TEXT NOT NULL,             -- idle | queued | running | retrying
+  detail   TEXT NOT NULL DEFAULT '',  -- 触发原因 / 错误 / 冷却剩余
+  updated  TEXT NOT NULL,
+  PRIMARY KEY (room, who)
+);
 """
 
-SCHEMA_VERSION = "2"
+SCHEMA_VERSION = "2"   # 新增表由 _SCHEMA 的 IF NOT EXISTS 幂等建出，不必重建库
 
 _LOCK = threading.Lock()
 _conn: sqlite3.Connection | None = None
@@ -96,20 +105,23 @@ class Message:
     body: str
     meta: dict
     ts: str
+    seq: int = 0        # 表的 rowid，和员工已读水位比较用
 
     def as_dict(self) -> dict:
         return {"id": self.id, "room": self.room, "sender": self.sender,
-                "kind": self.kind, "body": self.body, "meta": self.meta, "ts": self.ts}
+                "kind": self.kind, "body": self.body, "meta": self.meta, "ts": self.ts,
+                "seq": self.seq}
 
 
 def post(room: str, sender: str, body: str, kind: str = "msg", meta: dict | None = None) -> Message:
     m = Message(uuid.uuid4().hex, room, sender, kind, body, meta or {}, now_iso())
     with _LOCK:
         c = db()
-        c.execute("INSERT INTO messages(id,room,sender,kind,body,meta,ts) VALUES (?,?,?,?,?,?,?)",
-                  (m.id, m.room, m.sender, m.kind, m.body,
-                   json.dumps(m.meta, ensure_ascii=False), m.ts))
+        cur = c.execute("INSERT INTO messages(id,room,sender,kind,body,meta,ts) VALUES (?,?,?,?,?,?,?)",
+                        (m.id, m.room, m.sender, m.kind, m.body,
+                         json.dumps(m.meta, ensure_ascii=False), m.ts))
         c.commit()
+        m.seq = cur.lastrowid or 0
     return m
 
 
@@ -122,11 +134,11 @@ def since(room: str, last_id: str | None, limit: int = 200) -> list[Message]:
             anchor = c.execute("SELECT rowid FROM messages WHERE id=?", (last_id,)).fetchone()
             if anchor:
                 rows = c.execute(
-                    "SELECT * FROM messages WHERE room=? AND rowid>? ORDER BY rowid LIMIT ?",
+                    "SELECT rowid AS seq, * FROM messages WHERE room=? AND rowid>? ORDER BY rowid LIMIT ?",
                     (room, anchor["rowid"], limit)).fetchall()
         if not rows:
-            rows = c.execute("SELECT * FROM messages WHERE room=? ORDER BY rowid DESC LIMIT ?",
-                             (room, limit)).fetchall()
+            rows = c.execute("SELECT rowid AS seq, * FROM messages WHERE room=? "
+                             "ORDER BY rowid DESC LIMIT ?", (room, limit)).fetchall()
             rows = list(reversed(rows))
     return [_row_msg(r) for r in rows]
 
@@ -137,11 +149,12 @@ def history(room: str, before_id: str | None = None, limit: int = 50) -> list[Me
         c = db()
         if before_id:
             anchor = c.execute("SELECT rowid FROM messages WHERE id=?", (before_id,)).fetchone()
-            rows = c.execute("SELECT * FROM messages WHERE room=? AND rowid<? ORDER BY rowid DESC LIMIT ?",
+            rows = c.execute("SELECT rowid AS seq, * FROM messages WHERE room=? AND rowid<? "
+                             "ORDER BY rowid DESC LIMIT ?",
                              (room, anchor["rowid"] if anchor else -1, limit)).fetchall()
         else:
-            rows = c.execute("SELECT * FROM messages WHERE room=? ORDER BY rowid DESC LIMIT ?",
-                             (room, limit)).fetchall()
+            rows = c.execute("SELECT rowid AS seq, * FROM messages WHERE room=? "
+                             "ORDER BY rowid DESC LIMIT ?", (room, limit)).fetchall()
     return [_row_msg(r) for r in reversed(rows)]
 
 
@@ -150,7 +163,8 @@ def _row_msg(r: sqlite3.Row) -> Message:
         meta = json.loads(r["meta"])
     except (json.JSONDecodeError, TypeError):
         meta = {}
-    return Message(r["id"], r["room"], r["sender"], r["kind"], r["body"], meta, r["ts"])
+    return Message(r["id"], r["room"], r["sender"], r["kind"], r["body"], meta, r["ts"],
+                   r["seq"] if "seq" in r.keys() else 0)
 
 
 def last_id(room: str) -> str | None:
@@ -160,10 +174,100 @@ def last_id(room: str) -> str | None:
     return row["id"] if row else None
 
 
+def latest_seq(room: str) -> int:
+    """群里最后一条消息的序号，作为「全员读到了吗」的分母。"""
+    with _LOCK:
+        row = db().execute("SELECT COALESCE(MAX(rowid),0) AS s FROM messages WHERE room=?",
+                           (room,)).fetchone()
+    return int(row["s"])
+
+
 def get_cursor(room: str, who: str) -> str | None:
     with _LOCK:
         row = db().execute("SELECT last_id FROM cursors WHERE room=? AND who=?", (room, who)).fetchone()
     return row["last_id"] if row else None
+
+
+def cursor_seqs(room: str) -> dict[str, int]:
+    """每个员工读到了第几号消息；没游标（从没被唤醒过）记 0。"""
+    with _LOCK:
+        rows = db().execute("""
+            SELECT c.who AS who,
+                   COALESCE((SELECT m.rowid FROM messages m WHERE m.id = c.last_id), 0) AS seq
+            FROM cursors c WHERE c.room = ?"""
+                            , (room,)).fetchall()
+    return {r["who"]: int(r["seq"]) for r in rows}
+
+
+def read_states(room: str, names: list[str]) -> dict[str, dict]:
+    """已读/未读一览：每人读到第几号、还欠几条别人的发言、上次说话时间。
+
+    只统计 kind='msg'（sys/error 播报不算待办），最近 2000 条内计算——群聊状态接口用。
+    """
+    with _LOCK:
+        c = db()
+        seqs = {r["who"]: int(r["seq"]) for r in c.execute(
+            "SELECT c.who AS who, COALESCE((SELECT m.rowid FROM messages m WHERE m.id=c.last_id), 0) "
+            "AS seq FROM cursors c WHERE c.room=?", (room,))}
+        tail = [(int(r["seq"]), r["sender"], r["ts"]) for r in c.execute(
+            "SELECT rowid AS seq, sender, ts FROM messages WHERE room=? AND kind='msg' "
+            "ORDER BY rowid DESC LIMIT 2000", (room,))][::-1]
+
+    out: dict[str, dict] = {}
+    for name in names:
+        read = seqs.get(name, 0)
+        pending = [s for s in tail if s[0] > read and s[1] != name]
+        mine = [s for s in tail if s[0] > read and s[1] == name]
+        spoke = next((s[2] for s in reversed(tail) if s[1] == name), "")
+        out[name] = {
+            "read_seq": read,
+            "has_cursor": name in seqs,
+            "unread": len(pending),
+            "first_unread_ts": pending[0][2] if pending else "",
+            "last_spoke": spoke,
+            "seen_own": len(mine),
+        }
+    return out
+
+
+def beat() -> None:
+    """调度器心跳：前端据此区分「员工在摸鱼」和「调度器根本没跑」。"""
+    with _LOCK:
+        db().execute("INSERT INTO meta(key,value) VALUES('supervisor_beat',?) "
+                     "ON CONFLICT(key) DO UPDATE SET value=excluded.value", (now_iso(),))
+        db().commit()
+
+
+def supervisor_age() -> float | None:
+    """距调度器上一次心跳的秒数；从没跳过返回 None。"""
+    with _LOCK:
+        row = db().execute("SELECT value FROM meta WHERE key='supervisor_beat'").fetchone()
+    if not row:
+        return None
+    try:
+        t = datetime.fromisoformat(row["value"])
+    except (ValueError, TypeError):
+        return None
+    return max(0.0, (datetime.now(timezone.utc) - t).total_seconds())
+
+
+def set_member_state(room: str, who: str, state: str, detail: str = "") -> None:
+    """调度器写成员实时状态（queued/running/retrying/idle），跨进程可读。"""
+    with _LOCK:
+        db().execute(
+            "INSERT INTO queue_state(room,who,state,detail,updated) VALUES (?,?,?,?,?) "
+            "ON CONFLICT(room,who) DO UPDATE SET state=excluded.state, "
+            "detail=excluded.detail, updated=excluded.updated",
+            (room, who, state, detail[:300], now_iso()))
+        db().commit()
+
+
+def member_states(room: str) -> dict[str, dict]:
+    with _LOCK:
+        rows = db().execute("SELECT who, state, detail, updated FROM queue_state WHERE room=?",
+                            (room,)).fetchall()
+    return {r["who"]: {"state": r["state"], "detail": r["detail"], "updated": r["updated"]}
+            for r in rows}
 
 
 def set_cursor(room: str, who: str, last: str) -> None:

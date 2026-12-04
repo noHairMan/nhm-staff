@@ -1,7 +1,7 @@
 <script setup lang="ts">
 import { computed, onBeforeUnmount, onMounted, ref } from 'vue'
 import { api, subscribe } from '../api/client'
-import type { Message, Status, Turn, WorkFile } from '../types'
+import type { Member, Message, Status, Turn, WorkFile } from '../types'
 
 const msgs = ref<Message[]>([])
 const draft = ref('')
@@ -110,8 +110,49 @@ onBeforeUnmount(() => {
   if (poll) clearInterval(poll)
 })
 
-const activeRoles = computed(() => status.value?.roles ?? [])
-const isRunning = (n: string) => running.value.some((t) => t.who === n)
+const members = computed(() => status.value?.members ?? [])
+const supLive = computed(() => status.value?.supervisor_live ?? false)
+
+const ST: Record<string, { t: string; c: string }> = {
+  working: { t: '思考中', c: 'work' },
+  queued: { t: '排队中', c: 'queue' },
+  cooldown: { t: '退避冷却', c: 'cool' },
+  waiting: { t: '有待办', c: 'wait' },
+  idle: { t: '已读完', c: 'idle' },
+  offline: { t: '调度器未启动', c: 'off' },
+  unknown: { t: '未知', c: 'off' },
+}
+const st = (s: string) => ST[s] ?? ST.unknown
+
+/** 这条消息谁读到了：员工游标 >= 消息 seq 即为已读（发送者自己不算） */
+function readers(m: Message) {
+  if (!m.seq) return []
+  return members.value
+    .filter((x) => x.name !== m.sender && x.read_seq >= m.seq)
+    .map((x) => x.name)
+}
+/** 还没读到这条的同事 */
+function pending(m: Message) {
+  if (!m.seq) return []
+  return members.value
+    .filter((x) => x.name !== m.sender && x.read_seq < m.seq)
+    .map((x) => x.name)
+}
+const ago = (ts: string) => {
+  if (!ts) return '从没说过话'
+  const s = (Date.now() - new Date(ts).getTime()) / 1000
+  if (s < 60) return `${Math.max(1, Math.round(s))} 秒前`
+  if (s < 3600) return `${Math.round(s / 60)} 分钟前`
+  if (s < 86400) return `${Math.round(s / 3600)} 小时前`
+  return `${Math.round(s / 86400)} 天前`
+}
+
+/** 已读进度条：他的游标 / 群里最新消息号 */
+function barWidth(x: Member) {
+  const latest = status.value?.latest_seq ?? 0
+  if (!latest) return '0%'
+  return `${Math.min(100, Math.round((x.read_seq / latest) * 100))}%`
+}
 </script>
 
 <template>
@@ -128,6 +169,13 @@ const isRunning = (n: string) => running.value.some((t) => t.who === n)
           </div>
           <div class="text">
             <span v-for="(p, i) in parts(m.body)" :key="i" :class="{ at: p.at }">{{ p.t }}</span>
+          </div>
+          <div v-if="m.kind === 'msg' && members.length" class="receipt">
+            <template v-if="readers(m).length">
+              <span class="rd" :title="'已读：' + readers(m).join('、')">✓ {{ readers(m).join(' ') }}</span>
+            </template>
+            <span v-if="pending(m).length" class="unr">未读 {{ pending(m).join(' ') }}</span>
+            <span v-if="!readers(m).length && !pending(m).length" class="unr">—</span>
           </div>
         </div>
       </div>
@@ -147,27 +195,39 @@ const isRunning = (n: string) => running.value.some((t) => t.who === n)
     <aside class="side">
       <h3>运行</h3>
       <div class="row">
-        <span :class="['dot', live ? 'on' : '']" /> {{ live ? '已连接' : '离线' }}
+        <span :class="['dot', supLive ? 'on' : '']" />
+        {{ supLive ? '调度器在跑' : '调度器未启动' }}
         <span class="r">{{ status?.room ?? '' }}</span>
       </div>
+      <p v-if="status && !supLive" class="hint">
+        员工现在不会醒来。跑 <code>.venv\\Scripts\\python.exe -m staff.cli start</code>
+      </p>
       <div class="row" v-if="status">
         轮次 {{ status.totals.turns }} · 消息 {{ status.totals.messages }}
         <span class="r">${{ status.totals.cost_usd }}</span>
       </div>
       <div class="row" v-if="status">
         并发 {{ status.concurrency }} · 接力上限 {{ status.max_chain }}
-        <span class="r">心跳 {{ status.heartbeat_min || 'off' }}</span>
+        <span class="r">群内 #{{ status.latest_seq }}</span>
       </div>
 
-      <h3>员工</h3>
-      <div v-for="r in activeRoles" :key="r.name" class="row">
-        <span :class="['dot', isRunning(r.name) ? 'on' : '', r.wake_on === '*' ? 'leader' : '']" />
-        {{ r.name }}
-        <span class="r">{{ isRunning(r.name) ? '思考中' : r.wake_on === '*' ? '组长' : r.model }}</span>
+      <h3>员工状态</h3>
+      <div class="member" v-for="x in members" :key="x.name">
+        <div class="mrow">
+          <span :class="['pill', st(x.status).c]">{{ st(x.status).t }}</span>
+          <b>{{ x.name }}</b>
+          <span class="r">{{ ago(x.last_spoke) }}</span>
+        </div>
+        <div class="mbar"><i :style="{ width: barWidth(x) }" /></div>
+        <div class="msub">
+          <span v-if="!x.has_cursor">还没被唤醒过</span>
+          <span v-else>读到 #{{ x.read_seq }}{{ x.unread ? ` · 欠 ${x.unread} 条` : ' · 无积压' }}</span>
+          <span v-if="x.detail" class="det" :title="x.detail">{{ x.detail }}</span>
+        </div>
       </div>
-      <p v-if="!activeRoles.length" class="hint">还没有角色包</p>
+      <p v-if="!members.length" class="hint">还没有角色包</p>
 
-      <div class="tools" v-if="activeRoles.length">
+      <div class="tools" v-if="members.length">
         <button class="btn sec" @click="api.wake()">全员汇报</button>
       </div>
 

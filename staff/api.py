@@ -25,6 +25,59 @@ def _ok(**kw) -> dict:
     return {"ok": True, **kw}
 
 
+# 调度器心跳超过这个秒数就认为它没在跑（主循环每 ~1s 跳一次）
+SUPERVISOR_LIVE_S = 20.0
+
+
+def members_payload() -> dict:
+    """每个员工的「在不在干活 + 读到哪了」汇总。
+
+    状态来源分两层，互不混淆：
+    - 实时状态来自调度器写入的 queue_state（排队/思考/冷却），调度器没跑就没有；
+    - 已读水位来自 cursors，是持久事实：unread = 他还没处理的别人发言条数。
+    两者拼起来才能区分「空闲且已读完」「闲着但欠消息」「调度器根本没启动」。
+    """
+    names = roles.list_names()
+    states = bus.member_states(config.ROOM)
+    reads = bus.read_states(config.ROOM, names)
+    latest = bus.latest_seq(config.ROOM)
+    age = bus.supervisor_age()
+    sup_live = age is not None and age <= SUPERVISOR_LIVE_S
+
+    out = []
+    for n in names:
+        st = states.get(n, {})
+        live = st.get("state", "unknown")
+        r = reads.get(n, {"read_seq": 0, "unread": 0, "has_cursor": False,
+                          "last_spoke": "", "first_unread_ts": ""})
+        if not sup_live:
+            # 调度器停了：queue_state 里残留的 running/queued 都是过期信息，不能当真
+            shown = "offline"
+        elif live == "running":
+            shown = "working"
+        elif live == "queued":
+            shown = "queued"
+        elif live == "retrying":
+            shown = "cooldown"
+        elif r["unread"]:
+            shown = "waiting"        # 空闲但欠消息（没被 @ 到，或等他接手）
+        else:
+            shown = "idle"
+        out.append({
+            "name": n,
+            "status": shown,             # 给前端显示的最终判定
+            "raw_state": live,           # 调度器原始上报，排查用
+            "detail": st.get("detail", ""),
+            "read_seq": r["read_seq"],
+            "unread": r["unread"],
+            "has_cursor": r["has_cursor"],
+            "last_spoke": r["last_spoke"],
+            "first_unread_ts": r["first_unread_ts"],
+        })
+    return {"supervisor_live": sup_live, "supervisor_age": age,
+            "latest_seq": latest, "members": out}
+
+
 class SayBody(BaseModel):
     text: str = Field(min_length=1, max_length=20000)
     sender: str = "老板"
@@ -158,7 +211,6 @@ def create_app() -> FastAPI:
     # ---- 运行状态 / 控制 ----------------------------------------
     @app.get("/api/status")
     def status() -> dict:
-        rs = roles.load_all()
         return _ok(
             room=config.ROOM,
             concurrency=config.MAX_CONCURRENCY,
@@ -166,12 +218,15 @@ def create_app() -> FastAPI:
             heartbeat_min=config.HEARTBEAT_MIN,
             turn_timeout=config.TURN_TIMEOUT,
             work_dir=str(config.WORK_DIR),
-            roles=[{"name": n, "model": r.model, "wake_on": r.wake_on, "auto_start": r.auto_start}
-                   for n, r in rs.items()],
             running=bus.running_turns(),
             totals=bus.totals(),
-            cursors=bus.all_cursors(config.ROOM),
+            **members_payload(),
         )
+
+    @app.get("/api/members")
+    def members() -> dict:
+        """每个员工：正在干什么（排队/思考/冷却/空闲）、读到第几条、还欠几条没处理。"""
+        return _ok(**members_payload())
 
     @app.get("/api/turns")
     def turns(limit: int = Query(50, ge=1, le=500)) -> dict:
