@@ -27,6 +27,16 @@ htmlcov/
 .probe-tmp/
 *.log
 
+# Node / frontend
+node_modules/
+.vite/
+frontend/dist/
+npm-debug.log*
+
+# Runtime state (nhm-staff)
+.staff/
+work/
+
 # OS
 Thumbs.db
 .DS_Store

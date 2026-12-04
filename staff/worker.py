@@ -1,0 +1,204 @@
+"""员工的一轮：把新消息喂给现成的 claude CLI，回复发回群里。
+
+关键设计：
+- 员工不是常驻进程，而是「一次唤醒 = 一次 claude -p 调用」，用 --resume <session_id> 保持记忆。
+  进程崩溃/重启都不丢上下文（会话存在 ~/.claude 里），天然支持 24/7。
+- 失败绝不推进游标：消息仍是未读，下次唤醒会自动补上；429 之类瞬时错误按退避重试。
+- 全局节流：上游网关容易限流，两次 CLI 调用之间保持最小间隔并串行取号。
+"""
+
+from __future__ import annotations
+
+import json
+import os
+import re
+import subprocess
+import threading
+import time
+
+from . import bus, config, roles
+
+_MENTION = re.compile(r"@([\w一-鿿][\w一-鿿\-]*)")
+_throttle = threading.Lock()
+_last_call = 0.0
+
+
+def _wait_slot() -> None:
+    """全局最小间隔，避免同一瞬间多个员工一起打爆上游配额。"""
+    global _last_call
+    while True:
+        with _throttle:
+            wait = config.MIN_CALL_INTERVAL - (time.time() - _last_call)
+            if wait <= 0:
+                _last_call = time.time()
+                return
+        time.sleep(min(wait, 1.0))
+
+
+def build_prompt(room: str, new_msgs: list[bus.Message]) -> str:
+    lines = [f"[群聊 {room}] 自你上次发言后的新消息："]
+    lines += [f"- {m.sender}：{m.body}" for m in new_msgs]
+    lines.append("")
+    lines.append("请按协议回复（需要时用 @角色名 交接；无话可说回 NOOP）。")
+    return "\n".join(lines)
+
+
+def system_prompt(role: roles.Role, roster: list[str]) -> str:
+    return (role.prompt.rstrip()
+            + "\n\n"
+            + config.PROTOCOL.format(room=config.ROOM, roster=", ".join(roster),
+                                     workdir=str(config.WORK_DIR)))
+
+
+def _last_result_json(raw: str) -> dict | None:
+    """-p --output-format json 一般只有一个 JSON 对象；也兼容 stream-json 多行。"""
+    for line in reversed(raw.splitlines()):
+        line = line.strip()
+        if not line.startswith("{"):
+            continue
+        try:
+            j = json.loads(line)
+        except json.JSONDecodeError:
+            continue
+        if j.get("type") == "result":
+            return j
+    try:
+        j = json.loads(raw)
+        return j if j.get("type") == "result" else None
+    except (json.JSONDecodeError, ValueError):
+        return None
+
+
+def _retryable(data: dict | None, raw: str, proc: subprocess.CompletedProcess) -> bool:
+    blob = (raw or "") + (proc.stderr or "")
+    if any(k in blob for k in ("429", "rate limit", "overloaded", "529", "503", "timed out",
+                               "connection", "ECONNRESET")):
+        return True
+    if data is None:
+        return proc.returncode != 0
+    if data.get("api_error_status") in (429, 500, 502, 503, 529):
+        return True
+    return bool(data.get("is_error")) and not data.get("result")
+
+
+def _build_args(role: roles.Role, roster: list[str], sid_saved: str) -> list[str]:
+    args = [
+        config.CLAUDE_BIN, "-p",
+        "--output-format", "json",
+        "--model", role.model,
+        "--permission-mode", role.permission_mode,
+        "--add-dir", str(config.WORK_DIR),
+    ]
+    if role.effort:
+        args += ["--effort", role.effort]
+    if role.allowed_tools:
+        args += ["--allowed-tools", ",".join(role.allowed_tools)]
+    if role.mcp_config:
+        p = config.ROOT / role.mcp_config
+        if p.is_file():
+            args += ["--mcp-config", str(p), "--strict-mcp-config"]
+    for d in role.plugin_dirs:
+        pp = config.ROOT / d
+        if pp.is_dir():
+            args += ["--plugin-dir", str(pp)]
+    if sid_saved:
+        args += ["--resume", sid_saved]
+    args += ["--append-system-prompt", system_prompt(role, roster)]
+    return args
+
+
+def run_turn(role: roles.Role, room: str, roster: list[str], trigger: str,
+             chain: int = 0) -> dict:
+    """执行一轮。返回 {state, reply, mentions, cost_usd, session_id, error}。"""
+    env_cfg = config.load_dotenv()
+
+    new = [m for m in bus.since(room, bus.get_cursor(room, role.name)) if m.sender != role.name]
+    if not new:
+        tail = bus.last_id(room) or ""
+        if tail:
+            bus.set_cursor(room, role.name, tail)
+        return {"state": "idle", "reply": "", "mentions": [], "cost_usd": 0.0}
+
+    last_seen = new[-1].id
+    prompt = build_prompt(room, new)
+    session_file = config.DATA_DIR / f"session_{role.name}.txt"
+    sid_saved = session_file.read_text(encoding="utf-8").strip() if session_file.is_file() else ""
+    args = _build_args(role, roster, sid_saved)
+
+    turn_id = bus.turn_start(room, role.name, trigger)
+    env = dict(os.environ)
+    env.update(env_cfg)
+
+    err = ""
+    for attempt in range(1, config.RETRIES + 1):
+        _wait_slot()
+        try:
+            proc = subprocess.run(
+                args, input=prompt, capture_output=True, text=True,
+                encoding="utf-8", errors="replace",
+                cwd=str(config.WORK_DIR), env=env, timeout=config.TURN_TIMEOUT,
+            )
+        except subprocess.TimeoutExpired:
+            err = f"第 {attempt} 次：超过 {config.TURN_TIMEOUT:.0f}s 未返回"
+            if attempt < config.RETRIES:
+                time.sleep(config.RETRY_BASE * attempt)
+                continue
+            bus.turn_end(turn_id, "timeout", error=err)
+            bus.post(room, "系统", f"{role.name} 本轮超时（{err}），消息未丢，下次唤醒会重试。",
+                     "error", {"turn_id": turn_id, "chain": 0})
+            return {"state": "timeout", "reply": "", "mentions": [], "cost_usd": 0.0, "error": err}
+        except FileNotFoundError:
+            err = "claude 可执行文件未找到，请确认已安装并加入 PATH"
+            bus.turn_end(turn_id, "failed", error=err)
+            bus.post(room, "系统", f"{role.name} 无法启动：{err}", "error", {"chain": 0})
+            return {"state": "failed", "reply": "", "mentions": [], "cost_usd": 0.0, "error": err}
+
+        raw = (proc.stdout or "").strip()
+        with (config.LOG_DIR / f"{role.name}.log").open("a", encoding="utf-8") as f:
+            f.write(f"\n===== {bus.now_iso()} turn={turn_id} try={attempt} rc={proc.returncode} =====\n")
+            f.write(raw[-20000:])
+            if proc.stderr:
+                f.write("\n--stderr--\n" + proc.stderr[-8000:])
+
+        data = _last_result_json(raw)
+        if data is None:
+            err = (f"第 {attempt} 次：无法解析 CLI 输出 (rc={proc.returncode}): "
+                   f"{raw[-300:] or (proc.stderr or '')[-300:]}")
+        elif data.get("is_error"):
+            err = f"第 {attempt} 次：{(data.get('result') or '').strip()[:300] or 'is_error'}"
+        else:
+            err = ""
+
+        if not err and data is not None:
+            break                                   # 成功
+        if attempt < config.RETRIES and _retryable(data, raw, proc):
+            delay = config.RETRY_BASE * attempt
+            bus.turn_note(turn_id, f"重试 {attempt}/{config.RETRIES - 1}：{err[:120]}")
+            time.sleep(delay)
+            continue
+        break
+
+    if data is None or err:
+        # 失败：游标不动，消息保持未读，下次唤醒自动补投
+        bus.turn_end(turn_id, "failed", session_id=sid_saved,
+                     cost=float((data or {}).get("total_cost_usd") or 0), error=err)
+        bus.post(room, "系统", f"{role.name} 本轮失败：{err}", "error",
+                 {"turn_id": turn_id, "chain": 0})
+        return {"state": "failed", "reply": "", "mentions": [], "cost_usd": 0.0, "error": err}
+
+    sid = data.get("session_id") or sid_saved
+    if sid:
+        session_file.write_text(sid, encoding="utf-8")
+    reply = (data.get("result") or "").strip()
+    cost = float(data.get("total_cost_usd") or 0)
+    bus.set_cursor(room, role.name, last_seen)
+    mentions = sorted({m for m in _MENTION.findall(reply) if m in roster and m != role.name})
+    bus.turn_end(turn_id, "done", session_id=sid, cost=cost)
+
+    noop = reply.upper().strip(". ") == "NOOP"
+    if reply and not noop:
+        bus.post(room, role.name, reply, "msg",
+                 {"turn_id": turn_id, "cost_usd": cost, "mentions": mentions,
+                  "chain": chain, "model": role.model})
+    return {"state": "done", "reply": reply, "mentions": mentions, "cost_usd": cost,
+            "session_id": sid, "noop": noop}
