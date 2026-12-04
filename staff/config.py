@@ -6,12 +6,34 @@ import os
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
+ENV_FILE = ROOT / ".env"
+
+
+def load_dotenv(path: Path = ENV_FILE) -> dict[str, str]:
+    """把 .env 灌进 os.environ（不覆盖已有真实环境变量），并返回读到的键值。"""
+    out: dict[str, str] = {}
+    if not path.is_file():
+        return out
+    for raw in path.read_text(encoding="utf-8", errors="replace").splitlines():
+        line = raw.strip()
+        if not line or line.startswith("#") or "=" not in line:
+            continue
+        key, _, value = line.partition("=")
+        key, value = key.strip(), value.strip().strip('"').strip("'")
+        if key:
+            out[key] = value
+            os.environ.setdefault(key, value)
+    return out
+
+
+# 必须先灌 .env，下面这些 NHM_* 配置才读得到——否则写在 .env 里的开关会静默失效。
+load_dotenv()
+
 DATA_DIR = Path(os.environ.get("NHM_DATA_DIR", ROOT / ".staff"))
 DB_PATH = Path(os.environ.get("NHM_DB", DATA_DIR / "bus.sqlite3"))
 ROLES_DIR = Path(os.environ.get("NHM_ROLES_DIR", ROOT / "roles"))
 WORK_DIR = Path(os.environ.get("NHM_WORKDIR", ROOT / "work"))
 LOG_DIR = DATA_DIR / "logs"
-ENV_FILE = ROOT / ".env"
 
 ROOM = os.environ.get("NHM_ROOM", "main")
 PORT = int(os.environ.get("NHM_PORT", "8765"))
@@ -53,20 +75,3 @@ PROTOCOL = """\
 def ensure_dirs() -> None:
     for d in (DATA_DIR, LOG_DIR, ROLES_DIR, WORK_DIR):
         d.mkdir(parents=True, exist_ok=True)
-
-
-def load_dotenv(path: Path = ENV_FILE) -> dict[str, str]:
-    """把 .env 灌进 os.environ（不覆盖已有真实环境变量）。"""
-    out: dict[str, str] = {}
-    if not path.is_file():
-        return out
-    for raw in path.read_text(encoding="utf-8", errors="replace").splitlines():
-        line = raw.strip()
-        if not line or line.startswith("#") or "=" not in line:
-            continue
-        key, _, value = line.partition("=")
-        key, value = key.strip(), value.strip().strip('"').strip("'")
-        if key:
-            out[key] = value
-            os.environ.setdefault(key, value)
-    return out
