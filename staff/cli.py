@@ -1,37 +1,32 @@
-"""命令行入口：起调度器 / 起 API / 发言 / 管角色。
+"""命令行入口（Click）：起调度器 / 起 API / 发言 / 管角色。
 
-    python -m staff.cli start            # 只跑调度器（群聊大脑）
-    python -m staff.cli api              # 只跑 FastAPI（前端连它）
-    python -m staff.cli dev              # 同时起 API + 前端 vite（开发用）
-    python -m staff.cli say "任务内容"    # 以老板身份往群里发一条
-    python -m staff.cli tail             # 打印最近群聊
-    python -m staff.cli roles / add      # 角色包管理
+统一用 uv 启动，不用直接调 python：
+
+    uv run staff up                     # 一条命令起全部（推荐）
+    uv run staff api                    # 只跑 FastAPI（前端连它）
+    uv run staff dev                    # 同时起 API + 前端 vite（带 --reload）
+    uv run staff start                  # 只跑调度器（群聊大脑）
+    uv run staff say "任务内容"          # 以老板身份往群里发一条
+    uv run staff tail                   # 打印最近群聊
+    uv run staff roles / add            # 角色包管理
+
+装好依赖后也可以直接 `.venv\\Scripts\\staff.exe <子命令>`；
+`uv run python -m staff <子命令>` 同样有效（见 __main__.py）。
 """
 
 from __future__ import annotations
 
-import argparse
 import os
 import subprocess
 import sys
 from pathlib import Path
+from shutil import which
+
+import click
 
 from . import bus, config, roles
 
-
-def cmd_start(a: argparse.Namespace) -> int:
-    from . import supervisor
-
-    return supervisor.main(once=a.once)
-
-
-def cmd_api(a: argparse.Namespace) -> int:
-    import uvicorn
-
-    config.ensure_dirs()
-    print(f"FastAPI: http://{a.host}:{a.port}  (docs: /api/docs)")
-    uvicorn.run("staff.api:app", host=a.host, port=a.port, reload=a.reload)
-    return 0
+HELP_OPTION_NAMES = {"help_option_names": ["-h", "--help"]}
 
 
 def _node_paths() -> tuple[str | None, str | None]:
@@ -40,8 +35,6 @@ def _node_paths() -> tuple[str | None, str | None]:
     不用 npm.cmd：Windows 下 CreateProcess 无法直接跑批处理（要 cmd /c 包装），
     直接拿 node.exe 跑 vite 的 bin 脚本最稳，也顺带绕开 npm 的包装层。
     """
-    from shutil import which
-
     node = which("node") or which("node.exe")
     if not node:
         exe = "node.exe" if os.name == "nt" else "node"
@@ -60,12 +53,61 @@ def _node_paths() -> tuple[str | None, str | None]:
     return node, vite
 
 
+def _uv() -> str | None:
+    """uv 可执行文件路径；找不到就返回 None（调用方退回 sys.executable -m）。"""
+    return which("uv") or which("uv.exe")
+
+
+def _uvicorn_cmd(host: str, port: int, reload: bool) -> list[str]:
+    """起 uvicorn 的子进程命令：优先走 uv，退回到当前解释器。"""
+    uv = _uv()
+    if uv:
+        # --no-sync：uv run 已经同步过依赖，子进程不必再各自 sync 一遍（会明显变慢）
+        cmd = [uv, "run", "--no-sync", "uvicorn", "staff.api:app",
+               "--host", host, "--port", str(port)]
+    else:
+        cmd = [sys.executable, "-m", "uvicorn", "staff.api:app",
+               "--host", host, "--port", str(port)]
+    if reload:
+        cmd.append("--reload")
+    return cmd
+
+
 def _spawn(cmd: list[str], cwd: Path, log, env: dict[str, str] | None = None) -> subprocess.Popen:
     return subprocess.Popen(cmd, cwd=str(cwd), env=env or dict(os.environ),
                             stdout=log, stderr=subprocess.STDOUT)
 
 
-def cmd_up(a: argparse.Namespace) -> int:
+def _start_vite(fe: Path, logs: Path, env: dict[str, str] | None = None) -> subprocess.Popen | None:
+    """起前端 vite；缺 node 或依赖时只提示、不报错（返回 None）。"""
+    node, vite_bin = _node_paths()
+    if not node or not vite_bin:
+        click.echo("· 找不到 node 或 frontend/node_modules（先 cd frontend && npm install），"
+                   "跳过前端；后端照常运行")
+        return None
+    logs.mkdir(parents=True, exist_ok=True)
+    vf = open(logs / "vite.log", "w", encoding="utf-8")
+    try:
+        return _spawn([node, vite_bin], fe, vf, env)
+    except OSError as e:      # 起前端失败不该连带拖垮调度器与 API
+        click.echo(f"· 前端启动失败：{e}；后端照常运行")
+        return None
+
+
+@click.group(context_settings=HELP_OPTION_NAMES)
+def cli() -> None:
+    """nhm-staff AI 员工群聊。
+
+    \b
+      uv run staff up      一键起全部（调度器 + API + 前端）
+      uv run staff say     以老板身份发一条群消息
+      uv run staff tail    看最近群聊
+    """
+
+
+@cli.command(context_settings=HELP_OPTION_NAMES)
+@click.option("--no-front", "no_front", is_flag=True, help="不起前端，只跑调度器 + API")
+def up(no_front: bool) -> None:
     """一键起全部：调度器 + FastAPI（同一进程）+ 前端 vite。Ctrl+C 全收。
 
     调度器和 API 合在一个进程里跑（API 线程内嵌 supervisor 主循环），
@@ -75,7 +117,6 @@ def cmd_up(a: argparse.Namespace) -> int:
 
     config.ensure_dirs()
     logs = config.LOG_DIR / "up"
-    logs.mkdir(parents=True, exist_ok=True)
     procs: list[subprocess.Popen] = []
     stop = threading.Event()
 
@@ -83,7 +124,7 @@ def cmd_up(a: argparse.Namespace) -> int:
     sup = supervisor.Supervisor()
     th = threading.Thread(target=sup.run, daemon=True, name="supervisor")
     th.start()
-    print("✓ 调度器已启动（心跳/接力/补跑工作中）")
+    click.echo("✓ 调度器已启动（心跳/接力/补跑工作中）")
 
     import uvicorn
 
@@ -92,67 +133,84 @@ def cmd_up(a: argparse.Namespace) -> int:
     server = uvicorn.Server(uconf)
     th2 = threading.Thread(target=server.run, daemon=True, name="api")
     th2.start()
-    print(f"✓ FastAPI: http://{config.HOST}:{config.PORT}  (接口文档 /api/docs)")
+    click.echo(f"✓ FastAPI: http://{config.HOST}:{config.PORT}  (接口文档 /api/docs)")
 
-    fe = config.ROOT / "frontend"
     vite = None
-    if fe.is_dir() and not a.no_front:
-        node, vite_bin = _node_paths()
-        if not node or not vite_bin:
-            print("· 找不到 node 或 frontend/node_modules（先 cd frontend && npm install），"
-                  "跳过前端；后端照常运行")
-        else:
-            try:
-                vf = open(logs / "vite.log", "w", encoding="utf-8")
-                vite = _spawn([node, vite_bin], fe, vf)
-                procs.append(vite)
-                print("✓ 前端启动中 → http://localhost:5173  (日志 .staff/logs/up/vite.log)")
-            except OSError as e:      # 起前端失败不该连带拖垮调度器与 API
-                print(f"· 前端启动失败：{e}；后端照常运行")
-                vite = None
+    fe = config.ROOT / "frontend"
+    if fe.is_dir() and not no_front:
+        vite = _start_vite(fe, logs)
+        if vite:
+            procs.append(vite)
+            click.echo("✓ 前端启动中 → http://localhost:5173  (日志 .staff/logs/up/vite.log)")
     else:
-        print("· 未起前端（frontend/ 缺失或 --no-front）；后端 API 仍可用")
+        click.echo("· 未起前端（frontend/ 缺失或 --no-front）；后端 API 仍可用")
 
-    print("\n全部就绪。Ctrl+C 退出（会一并收掉前端）。\n")
+    click.echo("\n全部就绪。Ctrl+C 退出（会一并收掉前端）。\n")
     try:
         while not stop.is_set():
             if vite and vite.poll() is not None:
-                print("前端进程退出，详见 .staff/logs/up/vite.log（后端与调度器继续运行）")
+                click.echo("前端进程退出，详见 .staff/logs/up/vite.log（后端与调度器继续运行）")
                 procs.remove(vite)
                 vite = None
             stop.wait(2)
     except KeyboardInterrupt:
-        print("\n正在停止……")
+        click.echo("\n正在停止……")
     finally:
         sup.stop.set()
         server.should_exit = True
         for p in procs:
             p.terminate()
-    return 0
 
 
-def cmd_dev(a: argparse.Namespace) -> int:
-    """后端 uvicorn --reload + 前端 vite dev，Ctrl+C 一起收掉。"""
+@cli.command(context_settings=HELP_OPTION_NAMES)
+@click.option("--once", is_flag=True, help="处理完队列即退出（测试用）")
+def start(once: bool) -> None:
+    """只启动调度器（群聊大脑，不提供服务）。"""
+    from . import supervisor
+
+    raise SystemExit(supervisor.main(once=once))
+
+
+@cli.command(context_settings=HELP_OPTION_NAMES)
+@click.option("--host", default=config.HOST, show_default=True, help="监听地址")
+@click.option("--port", type=int, default=config.PORT, show_default=True, help="监听端口")
+@click.option("--reload", is_flag=True, help="改代码自动重启（开发用）")
+def api(host: str, port: int, reload: bool) -> None:
+    """启动 FastAPI 后端。"""
+    import uvicorn
+
+    config.ensure_dirs()
+    click.echo(f"FastAPI: http://{host}:{port}  (docs: /api/docs)")
+    uvicorn.run("staff.api:app", host=host, port=port, reload=reload)
+
+
+@cli.command(context_settings=HELP_OPTION_NAMES)
+@click.option("--api/--no-api", "with_api", default=True, show_default=True,
+              help="是否起 uvicorn")
+@click.option("--reload/--no-reload", "reload", default=True, show_default=True,
+              help="后端是否改代码自动重启")
+@click.option("--no-front", "no_front", is_flag=True, help="不起 vite")
+@click.option("--host", default="127.0.0.1", show_default=True, help="后端监听地址")
+def dev(with_api: bool, reload: bool, no_front: bool, host: str) -> None:
+    """后端 uvicorn（默认 --reload）+ 前端 vite dev，Ctrl+C 一起收掉。"""
     config.ensure_dirs()
     procs: list[subprocess.Popen] = []
     env = dict(os.environ)
-    if a.api:
-        procs.append(subprocess.Popen(
-            [sys.executable, "-m", "uvicorn", "staff.api:app",
-             "--host", "127.0.0.1", "--port", str(config.PORT), "--reload"],
-            cwd=str(config.ROOT), env=env))
+    if with_api:
+        procs.append(subprocess.Popen(_uvicorn_cmd(host, config.PORT, reload),
+                                      cwd=str(config.ROOT), env=env))
     fe = config.ROOT / "frontend"
-    if fe.is_dir() and not a.no_front:
+    if fe.is_dir() and not no_front:
         node, vite_bin = _node_paths()
         if node and vite_bin:
             procs.append(subprocess.Popen([node, vite_bin], cwd=str(fe), env=env))
         else:
-            print("· 跳过前端（找不到 node 或 frontend/node_modules）", file=sys.stderr)
+            click.echo("· 跳过前端（找不到 node 或 frontend/node_modules）", err=True)
     if not procs:
-        print("没有可启动的东西（--api / frontend 目录）。", file=sys.stderr)
-        return 2
-    print(f"已启动 {len(procs)} 个进程：API http://127.0.0.1:{config.PORT} / "
-          f"前端 http://localhost:5173  (Ctrl+C 停止)")
+        click.echo("没有可启动的东西（--api / frontend 目录）。", err=True)
+        raise SystemExit(2)
+    click.echo(f"已启动 {len(procs)} 个进程：API http://127.0.0.1:{config.PORT} / "
+               f"前端 http://localhost:5173  (Ctrl+C 停止)")
     try:
         for p in procs:
             p.wait()
@@ -161,114 +219,104 @@ def cmd_dev(a: argparse.Namespace) -> int:
     finally:
         for p in procs:
             p.terminate()
-    return 0
 
 
-def cmd_say(a: argparse.Namespace) -> int:
+@cli.command(context_settings=HELP_OPTION_NAMES)
+@click.argument("text", nargs=-1, required=True)
+def say(text: tuple[str, ...]) -> None:
+    """以老板身份发一条群消息。"""
     config.ensure_dirs()
-    text = " ".join(a.text).strip()
-    if not text:
-        print("说点什么呢。", file=sys.stderr)
-        return 2
-    mentioned = roles.extract_mentions(text, roles.list_names())
-    bus.post(config.ROOM, "老板", text, "msg", {"human": True, "mentions": mentioned})
-    print(f"已发送（点名：{', '.join(mentioned) or '无 → leader 接手'}）")
-    return 0
+    body = " ".join(text).strip()
+    if not body:
+        click.echo("说点什么呢。", err=True)
+        raise SystemExit(2)
+    mentioned = roles.extract_mentions(body, roles.list_names())
+    bus.post(config.ROOM, "老板", body, "msg", {"human": True, "mentions": mentioned})
+    click.echo(f"已发送（点名：{', '.join(mentioned) or '无 → leader 接手'}）")
 
 
-def cmd_tail(a: argparse.Namespace) -> int:
-    for m in bus.history(config.ROOM, limit=a.n):
+@cli.command(context_settings=HELP_OPTION_NAMES)
+@click.option("-n", "--lines", type=int, default=20, show_default=True, help="打印最近几条")
+def tail(lines: int) -> None:
+    """查看最近群聊。"""
+    for m in bus.history(config.ROOM, limit=lines):
         tag = {"sys": " ·sys", "error": " ·ERR"}.get(m.kind, "")
-        print(f"[{m.ts[11:19]}] {m.sender}{tag}: {m.body}")
-    return 0
+        click.echo(f"[{m.ts[11:19]}] {m.sender}{tag}: {m.body}")
 
 
-def cmd_roles(a: argparse.Namespace) -> int:
+@cli.command(context_settings=HELP_OPTION_NAMES)
+def roles_cmd() -> None:
+    """列出角色包。"""
     rs = roles.load_all()
     if not rs:
-        print("（还没有角色包，用 `python -m staff.cli add <名字> --prompt \"...\"` 建一个）")
-        return 0
+        click.echo("（还没有角色包，用 `uv run staff add <名字> --prompt \"...\"` 建一个）")
+        return
     for n, r in rs.items():
-        print(f"- {n}: model={r.model} effort={r.effort} wake_on={r.wake_on} "
-              f"perm={r.permission_mode} auto={r.auto_start} prompt={len(r.prompt)}字")
-    return 0
+        click.echo(f"- {n}: model={r.model} effort={r.effort} wake_on={r.wake_on} "
+                   f"perm={r.permission_mode} auto={r.auto_start} prompt={len(r.prompt)}字")
 
 
-def cmd_add(a: argparse.Namespace) -> int:
-    prompt = ""
-    if a.prompt_file:
-        prompt = open(a.prompt_file, encoding="utf-8").read()
-    elif a.prompt:
-        prompt = a.prompt
-    r = roles.load(a.name) or roles.Role(name=a.name)
-    if prompt:
-        r.prompt = prompt.strip()
-    if a.model:
-        r.model = a.model
-    if a.wake:
-        r.wake_on = a.wake
-    if a.perm:
-        r.permission_mode = a.perm
-    if a.tools:
-        r.allowed_tools = [t.strip() for t in a.tools.split(",") if t.strip()]
+# `roles` 与 staff/roles.py 同名，函数用 roles_cmd，命令名照旧。
+cli.add_command(roles_cmd, "roles")
+
+
+@cli.command(context_settings=HELP_OPTION_NAMES)
+@click.argument("name")
+@click.option("--prompt", default=None, help="系统提示词（一句话即可）")
+@click.option("--prompt-file", "prompt_file", default=None,
+              type=click.Path(exists=True, dir_okay=False, readable=True),
+              help="从文件读系统提示词")
+@click.option("--model", default=None, help="模型别名，如 Fast / Ultimate")
+@click.option("--wake", type=click.Choice(["@me", "*", "off"]), default=None,
+              help="唤醒规则：被 @ 才醒 / 全员发言都醒 / 永不自动醒")
+@click.option("--perm", type=click.Choice(["manual", "acceptEdits", "auto", "bypassPermissions"]),
+              default=None, help="权限模式")
+@click.option("--effort", default=None, help="思考强度，如 low / medium / high")
+@click.option("--tools", default=None, help="逗号分隔白名单，如 Read,Write,Bash")
+def add(name: str, prompt: str | None, prompt_file: str | None, model: str | None,
+        wake: str | None, perm: str | None, effort: str | None, tools: str | None) -> None:
+    """新增/修改角色包（已存在则按给的选项覆盖）。"""
+    body = ""
+    if prompt_file:
+        body = Path(prompt_file).read_text(encoding="utf-8")
+    elif prompt:
+        body = prompt
+    r = roles.load(name) or roles.Role(name=name)
+    if body:
+        r.prompt = body.strip()
+    if model:
+        r.model = model
+    if effort:
+        r.effort = effort
+    if wake:
+        r.wake_on = wake
+    if perm:
+        r.permission_mode = perm
+    if tools:
+        r.allowed_tools = [t.strip() for t in tools.split(",") if t.strip()]
     if not r.prompt:
-        print("必须给 --prompt 或 --prompt-file（首次创建角色需要系统提示词）", file=sys.stderr)
-        return 2
+        click.echo("必须给 --prompt 或 --prompt-file（首次创建角色需要系统提示词）", err=True)
+        raise SystemExit(2)
     p = roles.save(r)
-    print(f"已保存角色 {a.name} → {p}")
-    return 0
-
-
-def build_parser() -> argparse.ArgumentParser:
-    p = argparse.ArgumentParser(prog="staff", description="nhm-staff AI 员工群聊")
-    sub = p.add_subparsers(dest="cmd", required=True)
-
-    s = sub.add_parser("up", help="一键起全部：调度器 + API + 前端（推荐）")
-    s.add_argument("--no-front", action="store_true", help="不起前端")
-    s.set_defaults(fn=cmd_up)
-
-    s = sub.add_parser("start", help="只启动调度器（群聊大脑，不提供服务）")
-    s.add_argument("--once", action="store_true", help="处理完队列即退出（测试用）")
-    s.set_defaults(fn=cmd_start)
-
-    s = sub.add_parser("api", help="启动 FastAPI 后端")
-    s.add_argument("--host", default=config.HOST)
-    s.add_argument("--port", type=int, default=config.PORT)
-    s.add_argument("--reload", action="store_true")
-    s.set_defaults(fn=cmd_api)
-
-    s = sub.add_parser("dev", help="同时起 API 与前端（开发）")
-    s.add_argument("--no-front", action="store_true", help="不起 vite")
-    s.add_argument("--api", action="store_true", default=True, help="起 uvicorn（默认开）")
-    s.set_defaults(fn=cmd_dev)
-
-    s = sub.add_parser("say", help="以老板身份发一条群消息")
-    s.add_argument("text", nargs="+")
-    s.set_defaults(fn=cmd_say)
-
-    s = sub.add_parser("tail", help="查看最近群聊")
-    s.add_argument("-n", type=int, default=20)
-    s.set_defaults(fn=cmd_tail)
-
-    s = sub.add_parser("roles", help="列出角色包")
-    s.set_defaults(fn=cmd_roles)
-
-    s = sub.add_parser("add", help="新增/修改角色包")
-    s.add_argument("name")
-    s.add_argument("--prompt")
-    s.add_argument("--prompt-file")
-    s.add_argument("--model")
-    s.add_argument("--wake", choices=["@me", "*", "off"])
-    s.add_argument("--perm", dest="perm",
-                   choices=["manual", "acceptEdits", "auto", "bypassPermissions"])
-    s.add_argument("--tools", help="逗号分隔，如 Read,Write,Bash")
-    s.set_defaults(fn=cmd_add)
-    return p
+    click.echo(f"已保存角色 {name} → {p}")
 
 
 def main(argv: list[str] | None = None) -> int:
-    a = build_parser().parse_args(argv)
-    return a.fn(a)
+    """供 staff/__main__.py 与旧代码调用：返回退出码。"""
+    try:
+        cli(args=argv, prog_name="staff", standalone_mode=False)
+    except click.exceptions.Abort:
+        click.echo("已取消。", err=True)
+        return 1
+    except click.ClickException as e:    # 用法错误：打印中文提示而非 traceback
+        e.show()
+        return e.exit_code
+    except SystemExit as e:             # 命令内部主动退出（含 supervisor 的退出码）
+        return 0 if e.code is None else int(e.code)
+    except OSError as e:                # Windows 控制台编码一类的写失败，别甩 traceback
+        click.echo(f"输出失败：{e}", err=True)
+        return 1
+    return 0
 
 
 if __name__ == "__main__":

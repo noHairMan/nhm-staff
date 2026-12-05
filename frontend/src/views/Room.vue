@@ -63,7 +63,7 @@ async function say(text: string) {
     await tick()
     refreshStatus()
   } catch (e) {
-    error.value = `发送失败：${(e as Error).message}（后端在跑吗？python -m staff.cli api）`
+    error.value = `发送失败：${(e as Error).message}（后端在跑吗？uv run staff api）`
   } finally {
     sending.value = false
   }
@@ -87,7 +87,7 @@ onMounted(async () => {
     first.messages.forEach(push)
     live.value = true
   } else {
-    error.value = '连不上后端。先跑：python -m staff.cli api'
+    error.value = '连不上后端。先跑：uv run staff api'
   }
   stop = subscribe(
     (m) => {
@@ -206,7 +206,7 @@ function barWidth(x: Member) {
         <span class="r">{{ status?.room ?? '' }}</span>
       </div>
       <p v-if="status && !supLive" class="hint">
-        员工现在不会醒来。跑 <code>.venv\\Scripts\\python.exe -m staff.cli start</code>
+        员工现在不会醒来。跑 <code>uv run staff start</code>
       </p>
       <div class="row" v-if="status">
         轮次 {{ status.totals.turns }} · 消息 {{ status.totals.messages }}

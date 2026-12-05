@@ -13,7 +13,7 @@ staff/          后端 Python（FastAPI 只做 JSON API，不含页面）
   worker.py     一轮 = 一次 `claude -p --resume <session>` 调用
   supervisor.py 调度器：谁该醒、接力几层、失败了怎么退避
   api.py        FastAPI（/api/messages /api/say /api/roles /api/status /api/stream ...）
-  cli.py        命令入口
+  cli.py        命令入口（Click，命令名 `staff`）
 frontend/       Vue 3 + TS + Vite（独立工程，dev 时代理 /api → :8765）
 roles/          角色包：leader / dev / tester / writer
 work/           员工实际干活的目录（产物在这里，界面右侧能看到）
@@ -21,8 +21,11 @@ work/           员工实际干活的目录（产物在这里，界面右侧能�
 
 ## 跑起来
 
+用 [uv](https://docs.astral.sh/uv/) 管理环境与依赖，不要直接调 `python`：
+
 ```bash
-python -m staff.cli up        # 一条命令起全部：调度器 + API + 前端
+uv sync                       # 建 .venv 并装依赖（首次，或改过 pyproject.toml 后）
+uv run staff up               # 一条命令起全部：调度器 + API + 前端
 ```
 
 打开 http://localhost:5173 （接口文档 http://127.0.0.1:8765/api/docs）。Ctrl+C 一起停。
@@ -33,12 +36,16 @@ python -m staff.cli up        # 一条命令起全部：调度器 + API + 前端
 要分开跑（比如只调试后端）：
 
 ```bash
-python -m staff.cli api --port 8765      # 后端：JSON API + SSE
-python -m staff.cli start                # 调度器：群聊大脑（另开终端）
-cd frontend && npm run dev               # 前端：http://localhost:5173
+uv run staff api --port 8765   # 后端：JSON API + SSE
+uv run staff start             # 调度器：群聊大脑（另开终端）
+cd frontend && npm run dev     # 前端：http://localhost:5173
 ```
 
-只想试一轮接力：`python -m staff.cli start --once`。看群聊：`python -m staff.cli tail`。
+只想试一轮接力：`uv run staff start --once`。看群聊：`uv run staff tail`。
+全部子命令：`uv run staff --help`（`up` / `start` / `api` / `dev` / `say` / `tail` / `roles` / `add`）。
+
+> 命令名 `staff` 来自 `pyproject.toml` 的 `[project.scripts]`，`uv run` 会自动同步环境，所以
+> `uv run staff ...` 直接可用。等价写法：`uv run python -m staff ...`。
 
 ## 关键行为
 
