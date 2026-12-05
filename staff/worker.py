@@ -89,6 +89,8 @@ def _build_args(role: roles.Role, roster: list[str], sid_saved: str) -> list[str
         "--permission-mode", role.permission_mode,
         "--add-dir", str(config.WORK_DIR),
     ]
+    if role.max_turns > 0:
+        args += ["--max-turns", str(role.max_turns)]
     if role.effort:
         args += ["--effort", role.effort]
     if role.allowed_tools:
@@ -127,7 +129,8 @@ def run_turn(role: roles.Role, room: str, roster: list[str], trigger: str,
 
     turn_id = bus.turn_start(room, role.name, trigger)
     env = dict(os.environ)
-    env.update(env_cfg)
+    for k, v in env_cfg.items():
+        env.setdefault(k, v)
 
     err = ""
     for attempt in range(1, config.RETRIES + 1):

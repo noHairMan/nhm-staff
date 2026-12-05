@@ -95,7 +95,13 @@ onMounted(async () => {
       if (m.kind !== 'msg' || m.sender !== '老板') refreshStatus()
     },
     () => {
+      // 断线 → 离线，轮询兜底
+      live.value = false
+    },
+    () => {
+      // hello / 重连 → 在线 + 补差
       live.value = true
+      void tick()
     },
   )
   refreshStatus()

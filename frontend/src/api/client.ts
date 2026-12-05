@@ -46,7 +46,11 @@ export const api = {
 }
 
 /** SSE 增量；后端挂了会自动重连，失败时调用方回退到轮询。 */
-export function subscribe(onMessage: (m: Message) => void, onDown: () => void): () => void {
+export function subscribe(
+  onMessage: (m: Message) => void,
+  onDown: () => void,
+  onSync: () => void,
+): () => void {
   let es: EventSource | null = null
   let stopped = false
 
@@ -54,11 +58,13 @@ export function subscribe(onMessage: (m: Message) => void, onDown: () => void): 
     if (stopped) return
     es = new EventSource(BASE + '/api/stream')
     es.addEventListener('msg', (e) => onMessage(JSON.parse((e as MessageEvent).data)))
-    es.addEventListener('hello', () => onDown())
+    es.addEventListener('hello', () => {
+      onSync()       // 连接/重连成功 → 调用方标记在线并补差（断线窗口消息不会自动推送）
+    })
     es.onerror = () => {
       es?.close()
+      onDown()       // 断线 → 标记离线，轮询兜底接管
       if (!stopped) setTimeout(open, 3000)
-      onDown()
     }
   }
   open()

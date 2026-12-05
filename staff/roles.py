@@ -5,9 +5,12 @@
 
 from __future__ import annotations
 
+import re
 from dataclasses import dataclass, field
 
 from . import config
+
+_NAME_OK = re.compile(r"^[\w一-鿿][\w一-鿿\-]{0,31}$")
 
 
 def _scalar(v: str) -> str:
@@ -93,7 +96,18 @@ class Role:
 
 
 def path_for(name: str):
+    if not name or not _NAME_OK.match(name):
+        raise ValueError(f"非法角色名：{name!r}")
     return config.ROLES_DIR / f"{name}.yaml"
+
+
+_MENTION_RE = re.compile(r"@([\w一-鿿][\w一-鿿\-]*)")
+
+
+def extract_mentions(text: str, roster: list[str]) -> list[str]:
+    """词边界匹配 @角色名：@dev2 不会误命中 dev。与 worker 回包解析同一套规则。"""
+    found = set(_MENTION_RE.findall(text or ""))
+    return [w for w in roster if w in found]
 
 
 def from_dict(name: str, d: dict) -> Role:
@@ -154,6 +168,8 @@ def save(role: Role):
 
 
 def load(name: str) -> Role | None:
+    if not _NAME_OK.match(name or ""):
+        return None          # 非法名一律当「不存在」，调用方原有 None 分支即可兜住
     p = path_for(name)
     if not p.is_file():
         return None

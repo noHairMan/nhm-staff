@@ -129,18 +129,17 @@ def since(room: str, last_id: str | None, limit: int = 200) -> list[Message]:
     """返回 last_id 之后的消息（不含本身）；last_id 为空/失效则给最近 limit 条。"""
     with _LOCK:
         c = db()
-        rows = []
         if last_id:
             anchor = c.execute("SELECT rowid FROM messages WHERE id=?", (last_id,)).fetchone()
             if anchor:
                 rows = c.execute(
                     "SELECT rowid AS seq, * FROM messages WHERE room=? AND rowid>? ORDER BY rowid LIMIT ?",
                     (room, anchor["rowid"], limit)).fetchall()
-        if not rows:
-            rows = c.execute("SELECT rowid AS seq, * FROM messages WHERE room=? "
-                             "ORDER BY rowid DESC LIMIT ?", (room, limit)).fetchall()
-            rows = list(reversed(rows))
-    return [_row_msg(r) for r in rows]
+                return [_row_msg(r) for r in rows]
+            # 锚点失效（消息可能被清过）→ 回退到最近 limit 条
+        rows = c.execute("SELECT rowid AS seq, * FROM messages WHERE room=? "
+                         "ORDER BY rowid DESC LIMIT ?", (room, limit)).fetchall()
+    return [_row_msg(r) for r in reversed(rows)]
 
 
 def history(room: str, before_id: str | None = None, limit: int = 50) -> list[Message]:

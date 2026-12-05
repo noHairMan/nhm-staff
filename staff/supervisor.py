@@ -21,9 +21,7 @@ from . import bus, config, roles, worker
 
 
 def extract_mentions(text: str, roster: list[str]) -> list[str]:
-    from .worker import _MENTION
-
-    return sorted({m for m in _MENTION.findall(text or "") if m in roster})
+    return roles.extract_mentions(text, roster)
 
 
 class Supervisor:
@@ -31,6 +29,7 @@ class Supervisor:
         self.room = room or config.ROOM
         self.pending: queue.Queue[tuple[str, str, int]] = queue.Queue()
         self.queued: set[str] = set()
+        self.dropped: set[str] = set()   # 排队/轮次期间被去重吞掉的唤醒请求
         self.retry_at: dict[str, tuple[float, str, int]] = {}  # who -> (可再唤醒时刻, trigger, chain)
         self.lock = threading.Lock()
         self.stop = threading.Event()
@@ -47,6 +46,9 @@ class Supervisor:
             return
         with self.lock:
             if who in self.queued:
+                # 正在排队/轮次中：记一笔「本次请求被吞」，轮次结束后补醒，
+                # 否则 dispatch 已把消息计为已扫，唤醒意图就永久丢了。
+                self.dropped.add(who)
                 return
             self.queued.add(who)
         self.pending.put((who, trigger, chain))
@@ -115,8 +117,11 @@ class Supervisor:
             return
         self.last_activity = time.time()
         roster = roles.list_names()
-        leaders = [n for n in roster if (r := roles.load(n)) and r.is_leader]
-        for w in (leaders or roster)[:1]:
+        leaders = [n for n in roster if (r := roles.load(n)) and r.is_leader
+                   and r.auto_start and r.wake_on != "off"]
+        eligible = [n for n in roster if (r := roles.load(n))
+                    and r.auto_start and r.wake_on != "off"]
+        for w in (leaders or eligible)[:1]:
             self.enqueue(w, f"心跳自查（已闲置 {idle / 60:.0f} 分钟）", 1)
 
     # ---- 主循环 ---------------------------------------------------
@@ -179,6 +184,7 @@ class Supervisor:
         try:
             role = roles.load(who)
             if role is None:
+                bus.set_member_state(self.room, who, "idle", "角色已删除")
                 return
             res = worker.run_turn(role, self.room, roles.list_names(), trigger, chain=chain)
             with self.lock:
@@ -200,6 +206,12 @@ class Supervisor:
         finally:
             with self.lock:
                 self.queued.discard(who)
+                recheck = who in self.dropped
+                self.dropped.discard(who)
+            # 防丢唤醒：轮次期间到的新消息可能被 enqueue 因"已在队列"吞掉，
+            # 这里补一次队（run_turn 若无新未读会直接空转返回，不花钱）。
+            if recheck:
+                self.enqueue(who, "轮次中新增消息补跑", chain)
 
 
 def _parse_retry_after(err: str) -> float:

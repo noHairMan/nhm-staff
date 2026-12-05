@@ -145,9 +145,8 @@ def create_app() -> FastAPI:
         if not text:
             raise HTTPException(400, "empty")
         roster = roles.list_names()
-        mentioned = [m for m in (body.mentions or []) if m in roster] or [
-            w for w in roster if f"@{w}" in text
-        ]
+        mentioned = [m for m in (body.mentions or []) if m in roster] or \
+            roles.extract_mentions(text, roster)
         m = bus.post(config.ROOM, body.sender or "老板", text, "msg",
                      {"human": True, "mentions": mentioned})
         return _ok(id=m.id, mentions=mentioned)
@@ -169,6 +168,8 @@ def create_app() -> FastAPI:
 
     @app.get("/api/roles/{name}")
     def get_role(name: str) -> dict:
+        if not _NAME_RE.match(name):
+            raise HTTPException(400, "角色名非法")
         r = roles.load(name)
         if r is None:
             raise HTTPException(404, "no such role")
@@ -197,10 +198,13 @@ def create_app() -> FastAPI:
         p = roles.save(r)
         bus.post(config.ROOM, "系统", f"角色包已更新：{name}（model={r.model}, wake_on={r.wake_on}）",
                  "sys", {"role": name})
-        return _ok(path=str(p.relative_to(config.ROOT)).replace("\\", "/"))
+        rel = p if not p.is_relative_to(config.ROOT) else p.relative_to(config.ROOT)
+        return _ok(path=str(rel).replace("\\", "/"))
 
     @app.delete("/api/roles/{name}")
     def del_role(name: str) -> dict:
+        if not _NAME_RE.match(name):
+            raise HTTPException(400, "角色名非法")
         p = roles.path_for(name)
         if not p.is_file():
             raise HTTPException(404, "no such role")
@@ -243,7 +247,7 @@ def create_app() -> FastAPI:
         if not text.startswith("@"):
             text = " ".join(f"@{t}" for t in targets) + " " + text
         m = bus.post(config.ROOM, "老板", text, "msg",
-                     {"human": True, "mentions": [t for t in targets if f"@{t}" in text]})
+                     {"human": True, "mentions": roles.extract_mentions(text, targets)})
         return _ok(id=m.id, targets=targets)
 
     @app.get("/api/workdir")
@@ -252,7 +256,7 @@ def create_app() -> FastAPI:
         root = config.WORK_DIR
         items = []
         if root.is_dir():
-            for p in sorted(root.rglob("*"))[:400]:
+            for p in sorted(root.rglob("*")):
                 rel = p.relative_to(root)
                 if any(part.startswith(".") or part in ("node_modules", "__pycache__")
                        for part in rel.parts):
@@ -265,6 +269,8 @@ def create_app() -> FastAPI:
                         "mtime": datetime.fromtimestamp(st.st_mtime, tz=timezone.utc)
                         .isoformat(timespec="seconds"),
                     })
+                    if len(items) >= 400:
+                        break
         return _ok(root=str(root), files=items)
 
     return app

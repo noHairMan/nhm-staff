@@ -170,7 +170,7 @@ def cmd_say(a: argparse.Namespace) -> int:
     if not text:
         print("说点什么呢。", file=sys.stderr)
         return 2
-    mentioned = [w for w in roles.list_names() if f"@{w}" in text]
+    mentioned = roles.extract_mentions(text, roles.list_names())
     bus.post(config.ROOM, "老板", text, "msg", {"human": True, "mentions": mentioned})
     print(f"已发送（点名：{', '.join(mentioned) or '无 → leader 接手'}）")
     return 0
