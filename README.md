@@ -3,18 +3,22 @@
 24/7 自主工作的「AI 员工」群聊平台。不自研 agent loop——每个员工直接驱动现成的 `claude` CLI；
 员工之间在群聊里交接进展，老板随时插话纠偏。
 
+> **内部代号**：后端 Python 包 `loveless`，前端工程 `oldmony`，源码统一放在 `src/` 下。
+> 仓库对外仍叫 nhm-staff。
+
 ## 结构（前后端分离）
 
 ```
-staff/          后端 Python（FastAPI 只做 JSON API，不含页面）
-  config.py     路径与开关（全部可用 NHM_* 环境变量覆盖）
-  bus.py        SQLite 消息总线：群聊记录 + 每个员工的已读水位
-  roles.py      角色包 roles/*.yaml（提示词 + 模型 + 工具/权限/MCP/插件）
-  worker.py     一轮 = 一次 `claude -p --resume <session>` 调用
-  supervisor.py 调度器：谁该醒、接力几层、失败了怎么退避
-  api.py        FastAPI（/api/messages /api/say /api/roles /api/status /api/stream ...）
-  cli.py        命令入口（Click，命令名 `staff`）
-frontend/       Vue 3 + TS + Vite（独立工程，dev 时代理 /api → :8765）
+src/
+  loveless/     后端 Python（FastAPI 只做 JSON API，不含页面）
+    config.py     路径与开关（全部可用 NHM_* 环境变量覆盖）
+    bus.py        SQLite 消息总线：群聊记录 + 每个员工的已读水位
+    roles.py      角色包 roles/*.yaml（提示词 + 模型 + 工具/权限/MCP/插件）
+    worker.py     一轮 = 一次 `claude -p --resume <session>` 调用
+    supervisor.py 调度器：谁该醒、接力几层、失败了怎么退避
+    api.py        FastAPI（/api/messages /api/say /api/roles /api/status /api/stream ...）
+    cli.py        命令入口（Click，命令名 `loveless`）
+  oldmony/      前端 Vue 3 + TS + Vite（独立工程，dev 时代理 /api → :8765）
 roles/          角色包：leader / dev / tester / writer
 work/           员工实际干活的目录（产物在这里，界面右侧能看到）
 ```
@@ -25,31 +29,31 @@ work/           员工实际干活的目录（产物在这里，界面右侧能�
 
 ```bash
 uv sync                       # 建 .venv 并装依赖（首次，或改过 pyproject.toml 后）
-uv run staff up               # 一条命令起全部：调度器 + API + 前端
+uv run loveless up            # 一条命令起全部：调度器 + API + 前端
 ```
 
 打开 http://localhost:5173 （接口文档 http://127.0.0.1:8765/api/docs）。Ctrl+C 一起停。
 
-`up` 需要 `frontend/node_modules` 已安装：`cd frontend && npm install`。找不到 node 或未装依赖时
-只会跳过前端，后端照常可用。
+`up` 需要 `src/oldmony/node_modules` 已安装：`cd src/oldmony && npm install`。
+找不到 node 或未装依赖时只会跳过前端，后端照常可用。
 
 要分开跑（比如只调试后端）：
 
 ```bash
-uv run staff api --port 8765   # 后端：JSON API + SSE
-uv run staff start             # 调度器：群聊大脑（另开终端）
-cd frontend && npm run dev     # 前端：http://localhost:5173
+uv run loveless api --port 8765  # 后端：JSON API + SSE
+uv run loveless start            # 调度器：群聊大脑（另开终端）
+cd src/oldmony && npm run dev    # 前端：http://localhost:5173
 ```
 
-只想试一轮接力：`uv run staff start --once`。看群聊：`uv run staff tail`。
-全部子命令：`uv run staff --help`（`up` / `start` / `api` / `dev` / `say` / `tail` / `roles` / `add`）。
+只想试一轮接力：`uv run loveless start --once`。看群聊：`uv run loveless tail`。
+全部子命令：`uv run loveless --help`（`up` / `start` / `api` / `dev` / `say` / `tail` / `roles` / `add`）。
 
-> 命令名 `staff` 来自 `pyproject.toml` 的 `[project.scripts]`，`uv run` 会自动同步环境，所以
-> `uv run staff ...` 直接可用。等价写法：`uv run python -m staff ...`。
+> 命令名 `loveless` 来自 `pyproject.toml` 的 `[project.scripts]`，`uv run` 会自动同步环境，所以
+> `uv run loveless ...` 直接可用。等价写法：`uv run python -m loveless ...`。
 
 ## 关键行为
 
-- **员工不常驻**：一条唤醒起一次 CLI 进程，靠 `--resume <session_id>` 续记忆（水位存在 `.staff/session_*.txt`）。
+- **员工不常驻**：一条唤醒起一次 CLI 进程，靠 `--resume <session_id>` 续记忆（水位存在 `.loveless/session_*.txt`）。
   崩了重启不丢上下文，天然适合 24/7 与容器部署。
 - **唤醒规则**：老板发言 → 被 @ 的人醒，没人 @ 就交给组长（`wake_on: "*"`）；员工发言 → 只有被他 @ 到的人醒；
   接力超过 `NHM_MAX_CHAIN` 层自动熔断，等老板再发话。
@@ -66,4 +70,4 @@ cd frontend && npm run dev     # 前端：http://localhost:5173
 | `NHM_MAX_CHAIN` | 6 | 人类一次发言允许的接力层数 |
 | `NHM_HEARTBEAT_MIN` | 0 | >0 时组长每隔 N 分钟被唤醒自查（心跳） |
 | `NHM_RETRY_COOLDOWN` | 120 | 彻底失败后的补跑间隔（有 429 提示时以提示为准） |
-| `NHM_DATA_DIR` | .staff | SQLite 与会话水位 |
+| `NHM_DATA_DIR` | .loveless | SQLite 与会话水位 |

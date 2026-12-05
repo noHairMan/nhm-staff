@@ -99,7 +99,7 @@ class RoleBody(BaseModel):
 
 def create_app() -> FastAPI:
     config.ensure_dirs()
-    app = FastAPI(title="nhm-staff", version="0.1.0", docs_url="/api/docs", openapi_url="/api/openapi.json")
+    app = FastAPI(title="loveless", version="0.1.0", docs_url="/api/docs", openapi_url="/api/openapi.json")
     app.add_middleware(
         CORSMiddleware,
         allow_origins=[

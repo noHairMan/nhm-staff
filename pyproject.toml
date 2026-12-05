@@ -10,14 +10,14 @@ dependencies = [
 ]
 
 [project.scripts]
-# 装好依赖后即可 `uv run staff <子命令>`；等价旧写法 `uv run python -m staff`。
-staff = "staff.cli:main"
+# 装好依赖后即可 `uv run loveless <子命令>`；等价旧写法 `uv run python -m loveless`。
+loveless = "loveless.cli:main"
 
 [build-system]
 requires = ["uv_build>=0.13,<0.15"]
 build-backend = "uv_build"
 
 [tool.uv.build-backend]
-# 包目录就叫 staff/（不是 src/ 布局）
-module-name = "staff"
-module-root = ""
+# src 布局：源码全部在 src/ 下，后端包内部代号 loveless（src/loveless/）
+module-name = "loveless"
+module-root = "src"

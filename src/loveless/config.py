@@ -5,7 +5,9 @@ from __future__ import annotations
 import os
 from pathlib import Path
 
-ROOT = Path(__file__).resolve().parent.parent
+# 包位于 src/loveless/，仓库根在它的上两级
+ROOT = Path(__file__).resolve().parent.parent.parent
+SRC_DIR = ROOT / "src"
 ENV_FILE = ROOT / ".env"
 
 
@@ -29,11 +31,14 @@ def load_dotenv(path: Path = ENV_FILE) -> dict[str, str]:
 # 必须先灌 .env，下面这些 NHM_* 配置才读得到——否则写在 .env 里的开关会静默失效。
 load_dotenv()
 
-DATA_DIR = Path(os.environ.get("NHM_DATA_DIR", ROOT / ".staff"))
+DATA_DIR = Path(os.environ.get("NHM_DATA_DIR", ROOT / ".loveless"))
 DB_PATH = Path(os.environ.get("NHM_DB", DATA_DIR / "bus.sqlite3"))
 ROLES_DIR = Path(os.environ.get("NHM_ROLES_DIR", ROOT / "roles"))
 WORK_DIR = Path(os.environ.get("NHM_WORKDIR", ROOT / "work"))
 LOG_DIR = DATA_DIR / "logs"
+
+# 前端工程（内部代号 oldmony）
+FRONTEND_DIR = Path(os.environ.get("NHM_FRONTEND_DIR", SRC_DIR / "oldmony"))
 
 ROOM = os.environ.get("NHM_ROOM", "main")
 PORT = int(os.environ.get("NHM_PORT", "8765"))

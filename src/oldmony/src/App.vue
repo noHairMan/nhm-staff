@@ -9,7 +9,7 @@ const tab = ref<'room' | 'roles'>('room')
 <template>
   <div class="app">
     <header class="top">
-      <h1>nhm-staff</h1>
+      <h1>oldmony</h1>
       <nav class="tabs">
         <button :class="{ on: tab === 'room' }" @click="tab = 'room'">群聊</button>
         <button :class="{ on: tab === 'roles' }" @click="tab = 'roles'">角色包</button>

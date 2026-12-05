@@ -30,11 +30,11 @@ htmlcov/
 # Node / frontend
 node_modules/
 .vite/
-frontend/dist/
+src/oldmony/dist/
 npm-debug.log*
 
-# Runtime state (nhm-staff)
-.staff/
+# Runtime state (loveless)
+.loveless/
 work/
 
 # OS

@@ -2,16 +2,18 @@
 
 统一用 uv 启动，不用直接调 python：
 
-    uv run staff up                     # 一条命令起全部（推荐）
-    uv run staff api                    # 只跑 FastAPI（前端连它）
-    uv run staff dev                    # 同时起 API + 前端 vite（带 --reload）
-    uv run staff start                  # 只跑调度器（群聊大脑）
-    uv run staff say "任务内容"          # 以老板身份往群里发一条
-    uv run staff tail                   # 打印最近群聊
-    uv run staff roles / add            # 角色包管理
+    uv run loveless up                     # 一条命令起全部（推荐）
+    uv run loveless api                    # 只跑 FastAPI（前端连它）
+    uv run loveless dev                    # 同时起 API + 前端 vite（带 --reload）
+    uv run loveless start                  # 只跑调度器（群聊大脑）
+    uv run loveless say "任务内容"          # 以老板身份往群里发一条
+    uv run loveless tail                   # 打印最近群聊
+    uv run loveless roles / add            # 角色包管理
 
-装好依赖后也可以直接 `.venv\\Scripts\\staff.exe <子命令>`；
-`uv run python -m staff <子命令>` 同样有效（见 __main__.py）。
+装好依赖后也可以直接 `.venv\\Scripts\\loveless.exe <子命令>`；
+`uv run python -m loveless <子命令>` 同样有效（见 __main__.py）。
+
+内部代号：后端包 loveless，前端工程 src/oldmony。
 """
 
 from __future__ import annotations
@@ -46,7 +48,7 @@ def _node_paths() -> tuple[str | None, str | None]:
     vite = None
     for cand in ("node_modules/vite/bin/vite.js",
                  "node_modules/.bin/vite", "node_modules/.bin/vite.js"):
-        p = config.ROOT / "frontend" / Path(cand)
+        p = config.FRONTEND_DIR / Path(cand)
         if p.is_file():
             vite = str(p)
             break
@@ -63,10 +65,10 @@ def _uvicorn_cmd(host: str, port: int, reload: bool) -> list[str]:
     uv = _uv()
     if uv:
         # --no-sync：uv run 已经同步过依赖，子进程不必再各自 sync 一遍（会明显变慢）
-        cmd = [uv, "run", "--no-sync", "uvicorn", "staff.api:app",
+        cmd = [uv, "run", "--no-sync", "uvicorn", "loveless.api:app",
                "--host", host, "--port", str(port)]
     else:
-        cmd = [sys.executable, "-m", "uvicorn", "staff.api:app",
+        cmd = [sys.executable, "-m", "uvicorn", "loveless.api:app",
                "--host", host, "--port", str(port)]
     if reload:
         cmd.append("--reload")
@@ -82,7 +84,7 @@ def _start_vite(fe: Path, logs: Path, env: dict[str, str] | None = None) -> subp
     """起前端 vite；缺 node 或依赖时只提示、不报错（返回 None）。"""
     node, vite_bin = _node_paths()
     if not node or not vite_bin:
-        click.echo("· 找不到 node 或 frontend/node_modules（先 cd frontend && npm install），"
+        click.echo("· 找不到 node 或 src/oldmony/node_modules（先 cd src/oldmony && npm install），"
                    "跳过前端；后端照常运行")
         return None
     logs.mkdir(parents=True, exist_ok=True)
@@ -96,12 +98,12 @@ def _start_vite(fe: Path, logs: Path, env: dict[str, str] | None = None) -> subp
 
 @click.group(context_settings=HELP_OPTION_NAMES)
 def cli() -> None:
-    """nhm-staff AI 员工群聊。
+    """loveless（内部代号）AI 员工群聊。
 
     \b
-      uv run staff up      一键起全部（调度器 + API + 前端）
-      uv run staff say     以老板身份发一条群消息
-      uv run staff tail    看最近群聊
+      uv run loveless up      一键起全部（调度器 + API + 前端）
+      uv run loveless say     以老板身份发一条群消息
+      uv run loveless tail    看最近群聊
     """
 
 
@@ -128,7 +130,7 @@ def up(no_front: bool) -> None:
 
     import uvicorn
 
-    uconf = uvicorn.Config("staff.api:app", host=config.HOST, port=config.PORT,
+    uconf = uvicorn.Config("loveless.api:app", host=config.HOST, port=config.PORT,
                            log_level="warning")
     server = uvicorn.Server(uconf)
     th2 = threading.Thread(target=server.run, daemon=True, name="api")
@@ -136,20 +138,20 @@ def up(no_front: bool) -> None:
     click.echo(f"✓ FastAPI: http://{config.HOST}:{config.PORT}  (接口文档 /api/docs)")
 
     vite = None
-    fe = config.ROOT / "frontend"
+    fe = config.FRONTEND_DIR
     if fe.is_dir() and not no_front:
         vite = _start_vite(fe, logs)
         if vite:
             procs.append(vite)
-            click.echo("✓ 前端启动中 → http://localhost:5173  (日志 .staff/logs/up/vite.log)")
+            click.echo("✓ 前端启动中 → http://localhost:5173  (日志 .loveless/logs/up/vite.log)")
     else:
-        click.echo("· 未起前端（frontend/ 缺失或 --no-front）；后端 API 仍可用")
+        click.echo("· 未起前端（src/oldmony/ 缺失或 --no-front）；后端 API 仍可用")
 
     click.echo("\n全部就绪。Ctrl+C 退出（会一并收掉前端）。\n")
     try:
         while not stop.is_set():
             if vite and vite.poll() is not None:
-                click.echo("前端进程退出，详见 .staff/logs/up/vite.log（后端与调度器继续运行）")
+                click.echo("前端进程退出，详见 .loveless/logs/up/vite.log（后端与调度器继续运行）")
                 procs.remove(vite)
                 vite = None
             stop.wait(2)
@@ -181,7 +183,7 @@ def api(host: str, port: int, reload: bool) -> None:
 
     config.ensure_dirs()
     click.echo(f"FastAPI: http://{host}:{port}  (docs: /api/docs)")
-    uvicorn.run("staff.api:app", host=host, port=port, reload=reload)
+    uvicorn.run("loveless.api:app", host=host, port=port, reload=reload)
 
 
 @cli.command(context_settings=HELP_OPTION_NAMES)
@@ -199,15 +201,15 @@ def dev(with_api: bool, reload: bool, no_front: bool, host: str) -> None:
     if with_api:
         procs.append(subprocess.Popen(_uvicorn_cmd(host, config.PORT, reload),
                                       cwd=str(config.ROOT), env=env))
-    fe = config.ROOT / "frontend"
+    fe = config.FRONTEND_DIR
     if fe.is_dir() and not no_front:
         node, vite_bin = _node_paths()
         if node and vite_bin:
             procs.append(subprocess.Popen([node, vite_bin], cwd=str(fe), env=env))
         else:
-            click.echo("· 跳过前端（找不到 node 或 frontend/node_modules）", err=True)
+            click.echo("· 跳过前端（找不到 node 或 src/oldmony/node_modules）", err=True)
     if not procs:
-        click.echo("没有可启动的东西（--api / frontend 目录）。", err=True)
+        click.echo("没有可启动的东西（--api / src/oldmony 目录）。", err=True)
         raise SystemExit(2)
     click.echo(f"已启动 {len(procs)} 个进程：API http://127.0.0.1:{config.PORT} / "
                f"前端 http://localhost:5173  (Ctrl+C 停止)")
@@ -249,14 +251,14 @@ def roles_cmd() -> None:
     """列出角色包。"""
     rs = roles.load_all()
     if not rs:
-        click.echo("（还没有角色包，用 `uv run staff add <名字> --prompt \"...\"` 建一个）")
+        click.echo("（还没有角色包，用 `uv run loveless add <名字> --prompt \"...\"` 建一个）")
         return
     for n, r in rs.items():
         click.echo(f"- {n}: model={r.model} effort={r.effort} wake_on={r.wake_on} "
                    f"perm={r.permission_mode} auto={r.auto_start} prompt={len(r.prompt)}字")
 
 
-# `roles` 与 staff/roles.py 同名，函数用 roles_cmd，命令名照旧。
+# `roles` 与 loveless/roles.py 同名，函数用 roles_cmd，命令名照旧。
 cli.add_command(roles_cmd, "roles")
 
 
@@ -302,9 +304,9 @@ def add(name: str, prompt: str | None, prompt_file: str | None, model: str | Non
 
 
 def main(argv: list[str] | None = None) -> int:
-    """供 staff/__main__.py 与旧代码调用：返回退出码。"""
+    """供 loveless/__main__.py 与旧代码调用：返回退出码。"""
     try:
-        cli(args=argv, prog_name="staff", standalone_mode=False)
+        cli(args=argv, prog_name="loveless", standalone_mode=False)
     except click.exceptions.Abort:
         click.echo("已取消。", err=True)
         return 1

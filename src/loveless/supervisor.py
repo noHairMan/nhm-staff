@@ -149,7 +149,7 @@ class Supervisor:
             bus.post(self.room, "系统", f"已回收 {stale} 个上一次异常退出留下的轮次。", "sys")
         if not roles.list_names():
             bus.post(self.room, "系统",
-                     "还没有任何角色包。跑 `uv run staff add 角色名` 或打开网页新增。", "sys")
+                     "还没有任何角色包。跑 `uv run loveless add 角色名` 或打开网页新增。", "sys")
         else:
             bus.post(self.room, "系统",
                      f"调度器上线：房间 {self.room}，员工 {', '.join(roles.list_names())}，"
@@ -222,7 +222,7 @@ def _parse_retry_after(err: str) -> float:
 
 
 def main(once: bool = False) -> int:
-    """只跑调度器（网页请单独起：uv run staff api）。"""
+    """只跑调度器（网页请单独起：uv run loveless api）。"""
     config.ensure_dirs()
     sup = Supervisor()
     try:
