@@ -35,6 +35,7 @@ DATA_DIR = Path(os.environ.get("NHM_DATA_DIR", ROOT / ".loveless"))
 DB_PATH = Path(os.environ.get("NHM_DB", DATA_DIR / "bus.sqlite3"))
 ROLES_DIR = Path(os.environ.get("NHM_ROLES_DIR", ROOT / "roles"))
 WORK_DIR = Path(os.environ.get("NHM_WORKDIR", ROOT / "work"))
+MEMORY_DIR = DATA_DIR / "memories"
 LOG_DIR = DATA_DIR / "logs"
 
 # 前端工程（内部代号 oldmony）
@@ -88,5 +89,5 @@ RETRY_COOLDOWN_CAP = float(os.environ.get("NHM_RETRY_COOLDOWN_CAP", "600"))
 
 
 def ensure_dirs() -> None:
-    for d in (DATA_DIR, LOG_DIR, ROLES_DIR, WORK_DIR):
+    for d in (DATA_DIR, LOG_DIR, ROLES_DIR, WORK_DIR, MEMORY_DIR):
         d.mkdir(parents=True, exist_ok=True)

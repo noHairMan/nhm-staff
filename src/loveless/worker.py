@@ -42,11 +42,21 @@ def build_prompt(room: str, new_msgs: list[bus.Message]) -> str:
 
 
 def system_prompt(role: roles.Role, roster: list[str]) -> str:
-    return (role.prompt.rstrip()
-            + "\n\n"
-            + roles.PROTOCOL.format(room=config.ROOM, roster=", ".join(roster),
+    from . import memory
+    parts = [role.prompt.rstrip()]
+    if role.goal:
+        parts.append(f"\n\n## 你的目标\n{role.goal}")
+    if role.backstory:
+        parts.append(f"\n\n## 你的背景\n{role.backstory}")
+    # 注入长期记忆
+    if role.memory == "on":
+        mem_block = memory.format_for_prompt(role.name)
+        if mem_block:
+            parts.append(f"\n\n{mem_block}")
+    parts.append("\n\n" + roles.PROTOCOL.format(room=config.ROOM, roster=", ".join(roster),
                                     workdir=str(config.WORK_DIR),
                                     sender=config.HUMAN_SENDER))
+    return "".join(parts)
 
 
 def _last_result_json(raw: str) -> dict | None:
@@ -202,5 +212,10 @@ def run_turn(role: roles.Role, room: str, roster: list[str], trigger: str,
         bus.post(room, role.name, reply, "msg",
                  {"turn_id": turn_id, "cost_usd": cost, "mentions": mentions,
                   "chain": chain, "model": role.model})
+        # 自动提取并保存记忆
+        if role.memory == "on":
+            from . import memory
+            for item in memory.extract_from_reply(reply):
+                memory.append(role.name, item, source=f"turn:{turn_id}")
     return {"state": "done", "reply": reply, "mentions": mentions, "cost_usd": cost,
             "session_id": sid, "noop": noop}

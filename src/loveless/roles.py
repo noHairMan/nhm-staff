@@ -89,6 +89,8 @@ def parse_simple_yaml(text: str) -> dict:
 class Role:
     name: str
     prompt: str = ""
+    goal: str = ""
+    backstory: str = ""
     model: str = field(default_factory=lambda: config.DEFAULT_MODEL)
     effort: str = field(default_factory=lambda: config.DEFAULT_EFFORT)
     permission_mode: str = "acceptEdits"
@@ -98,6 +100,7 @@ class Role:
     auto_start: bool = True
     wake_on: str = "@me"                 # "@me" | "*"（任何新消息都醒，适合 leader）| "off"
     max_turns: int = 0                   # >0 传给 --max-turns，限制单轮工具调用轮数
+    memory: str = ""                    # 长期记忆："on" 启用，空字符串禁用
 
     @property
     def is_leader(self) -> bool:
@@ -177,6 +180,8 @@ def from_dict(name: str, d: dict) -> Role:
     return Role(
         name=name,
         prompt=str(d.get("prompt") or ""),
+        goal=str(d.get("goal") or ""),
+        backstory=str(d.get("backstory") or ""),
         model=str(d.get("model") or config.DEFAULT_MODEL),
         effort=str(d.get("effort") or config.DEFAULT_EFFORT),
         permission_mode=str(d.get("permission_mode") or "acceptEdits"),
@@ -186,6 +191,7 @@ def from_dict(name: str, d: dict) -> Role:
         auto_start=str(d.get("auto_start", "true")).lower() not in ("false", "no", "0"),
         wake_on=str(d.get("wake_on") or "@me"),
         max_turns=max_turns,
+        memory=str(d.get("memory") or ""),
     )
 
 
@@ -208,8 +214,15 @@ def to_yaml(role: Role) -> str:
     if role.plugin_dirs:
         lines.append("plugin_dirs:")
         lines += [f"  - {p}" for p in role.plugin_dirs]
+    if role.memory:
+        lines.append(f"memory: {role.memory}")
     lines.append("prompt: |")
     lines += ["  " + ln for ln in (role.prompt or "").splitlines()]
+    if role.goal:
+        lines.append(f"goal: {role.goal}")
+    if role.backstory:
+        lines.append("backstory: |")
+        lines += ["  " + ln for ln in (role.backstory or "").splitlines()]
     return "\n".join(lines) + "\n"
 
 
