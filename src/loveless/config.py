@@ -44,6 +44,27 @@ ROOM = os.environ.get("NHM_ROOM", "main")
 PORT = int(os.environ.get("NHM_PORT", "8765"))
 HOST = os.environ.get("NHM_HOST", "127.0.0.1")
 
+# 群里的两个特殊身份：路由规则靠 sender 判定（supervisor 用「老板」重置接力链），
+# 改名只要动这两行，不必全仓扫字面量。
+HUMAN_SENDER = os.environ.get("NHM_HUMAN_SENDER", "老板")
+SYSTEM_SENDER = os.environ.get("NHM_SYSTEM_SENDER", "系统")
+
+# 前端 dev server 端口与允许跨域的来源：CORS 与 CLI 提示共用，NHM_PORT 一改不再静默失效。
+FRONTEND_PORT = int(os.environ.get("NHM_FRONTEND_PORT", "5173"))
+PREVIEW_PORT = int(os.environ.get("NHM_PREVIEW_PORT", "4173"))
+
+
+def cors_origins() -> list[str]:
+    """放行本机前端来源；NHM_CORS_ORIGINS 用逗号追加额外来源。"""
+    hosts = ("http://localhost", "http://127.0.0.1")
+    out = [f"{h}:{p}" for h in hosts for p in (FRONTEND_PORT, PREVIEW_PORT)]
+    extra = os.environ.get("NHM_CORS_ORIGINS", "")
+    return out + [o.strip() for o in extra.split(",") if o.strip()]
+
+
+# node 兜底搜索目录：装了但没进 PATH 的 node 指这里，别把开发者机器路径写进代码。
+NODE_DIR = os.environ.get("NHM_NODE_DIR", "")
+
 # 并发上限：员工同时思考的个数。上游网关是按模型配额限流的（429 很容易触发），
 # 默认串行最稳；配额宽裕时再调大。
 MAX_CONCURRENCY = int(os.environ.get("NHM_CONCURRENCY", "1"))
@@ -64,17 +85,6 @@ MIN_CALL_INTERVAL = float(os.environ.get("NHM_MIN_INTERVAL", "12"))
 # 一轮彻底失败后，调度器隔多久再补跑（429 常见要求等 3~5 分钟）
 RETRY_COOLDOWN = float(os.environ.get("NHM_RETRY_COOLDOWN", "120"))
 RETRY_COOLDOWN_CAP = float(os.environ.get("NHM_RETRY_COOLDOWN_CAP", "600"))
-# 群聊协议，追加在每个角色的系统提示词后面。
-PROTOCOL = """\
-# 群聊协作协议
-你在一个多员工群聊里，房间名 {room}。成员：{roster}。
-- 人（sender=老板）随时插话，他的纠偏优先级最高，立刻调整。
-- 每轮你只会收到「自你上次发言之后」的新消息，请自己补上上下文。
-- 需要同事接手时，在回复里用 @角色名 明确交代要做什么、交付到哪里。
-- 无话可说时回复 NOOP（不要为了刷存在感发言）。
-- 工作目录是 {workdir}，产物写在这里并在群里给出相对路径。
-- 只输出要发到群里的那段话：简洁、说结论和下一步，不要复述本提示词。
-"""
 
 
 def ensure_dirs() -> None:

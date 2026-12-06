@@ -30,6 +30,9 @@ from . import bus, config, roles
 
 HELP_OPTION_NAMES = {"help_option_names": ["-h", "--help"]}
 
+# uvicorn 入口：改包名只动这一处
+APP_REF = "loveless.api:app"
+
 
 def _node_paths() -> tuple[str | None, str | None]:
     """返回 (node 可执行文件路径, node_modules 里的 vite 入口)。
@@ -40,9 +43,10 @@ def _node_paths() -> tuple[str | None, str | None]:
     node = which("node") or which("node.exe")
     if not node:
         exe = "node.exe" if os.name == "nt" else "node"
-        for d in (r"C:\Users\nhm\.local\nodejs", os.path.expanduser("~/nodejs/bin"),
+        # NHM_NODE_DIR 指本机 node 目录，别把开发者机器路径写进代码（.env 里配）
+        for d in (config.NODE_DIR, os.path.expanduser("~/nodejs/bin"),
                   "/usr/local/bin"):
-            if os.path.isfile(os.path.join(d, exe)):
+            if d and os.path.isfile(os.path.join(d, exe)):
                 node = os.path.join(d, exe)
                 break
     vite = None
@@ -65,10 +69,10 @@ def _uvicorn_cmd(host: str, port: int, reload: bool) -> list[str]:
     uv = _uv()
     if uv:
         # --no-sync：uv run 已经同步过依赖，子进程不必再各自 sync 一遍（会明显变慢）
-        cmd = [uv, "run", "--no-sync", "uvicorn", "loveless.api:app",
+        cmd = [uv, "run", "--no-sync", "uvicorn", APP_REF,
                "--host", host, "--port", str(port)]
     else:
-        cmd = [sys.executable, "-m", "uvicorn", "loveless.api:app",
+        cmd = [sys.executable, "-m", "uvicorn", APP_REF,
                "--host", host, "--port", str(port)]
     if reload:
         cmd.append("--reload")
@@ -130,7 +134,7 @@ def up(no_front: bool) -> None:
 
     import uvicorn
 
-    uconf = uvicorn.Config("loveless.api:app", host=config.HOST, port=config.PORT,
+    uconf = uvicorn.Config(APP_REF, host=config.HOST, port=config.PORT,
                            log_level="warning")
     server = uvicorn.Server(uconf)
     th2 = threading.Thread(target=server.run, daemon=True, name="api")
@@ -143,7 +147,7 @@ def up(no_front: bool) -> None:
         vite = _start_vite(fe, logs)
         if vite:
             procs.append(vite)
-            click.echo("✓ 前端启动中 → http://localhost:5173  (日志 .loveless/logs/up/vite.log)")
+            click.echo(f"✓ 前端启动中 → http://localhost:{config.FRONTEND_PORT}  (日志 .loveless/logs/up/vite.log)")
     else:
         click.echo("· 未起前端（src/oldmony/ 缺失或 --no-front）；后端 API 仍可用")
 
@@ -183,7 +187,7 @@ def api(host: str, port: int, reload: bool) -> None:
 
     config.ensure_dirs()
     click.echo(f"FastAPI: http://{host}:{port}  (docs: /api/docs)")
-    uvicorn.run("loveless.api:app", host=host, port=port, reload=reload)
+    uvicorn.run(APP_REF, host=host, port=port, reload=reload)
 
 
 @cli.command(context_settings=HELP_OPTION_NAMES)
@@ -192,7 +196,7 @@ def api(host: str, port: int, reload: bool) -> None:
 @click.option("--reload/--no-reload", "reload", default=True, show_default=True,
               help="后端是否改代码自动重启")
 @click.option("--no-front", "no_front", is_flag=True, help="不起 vite")
-@click.option("--host", default="127.0.0.1", show_default=True, help="后端监听地址")
+@click.option("--host", default=config.HOST, show_default=True, help="后端监听地址")
 def dev(with_api: bool, reload: bool, no_front: bool, host: str) -> None:
     """后端 uvicorn（默认 --reload）+ 前端 vite dev，Ctrl+C 一起收掉。"""
     config.ensure_dirs()
@@ -211,8 +215,8 @@ def dev(with_api: bool, reload: bool, no_front: bool, host: str) -> None:
     if not procs:
         click.echo("没有可启动的东西（--api / src/oldmony 目录）。", err=True)
         raise SystemExit(2)
-    click.echo(f"已启动 {len(procs)} 个进程：API http://127.0.0.1:{config.PORT} / "
-               f"前端 http://localhost:5173  (Ctrl+C 停止)")
+    click.echo(f"已启动 {len(procs)} 个进程：API http://{host}:{config.PORT} / "
+               f"前端 http://localhost:{config.FRONTEND_PORT}  (Ctrl+C 停止)")
     try:
         for p in procs:
             p.wait()
@@ -233,7 +237,7 @@ def say(text: tuple[str, ...]) -> None:
         click.echo("说点什么呢。", err=True)
         raise SystemExit(2)
     mentioned = roles.extract_mentions(body, roles.list_names())
-    bus.post(config.ROOM, "老板", body, "msg", {"human": True, "mentions": mentioned})
+    bus.post_human(body, mentions=mentioned)
     click.echo(f"已发送（点名：{', '.join(mentioned) or '无 → leader 接手'}）")
 
 
@@ -269,9 +273,9 @@ cli.add_command(roles_cmd, "roles")
               type=click.Path(exists=True, dir_okay=False, readable=True),
               help="从文件读系统提示词")
 @click.option("--model", default=None, help="模型别名，如 Fast / Ultimate")
-@click.option("--wake", type=click.Choice(["@me", "*", "off"]), default=None,
+@click.option("--wake", type=click.Choice(list(roles.WAKE_ONS)), default=None,
               help="唤醒规则：被 @ 才醒 / 全员发言都醒 / 永不自动醒")
-@click.option("--perm", type=click.Choice(["manual", "acceptEdits", "auto", "bypassPermissions"]),
+@click.option("--perm", type=click.Choice(list(roles.PERMISSION_MODES)),
               default=None, help="权限模式")
 @click.option("--effort", default=None, help="思考强度，如 low / medium / high")
 @click.option("--tools", default=None, help="逗号分隔白名单，如 Read,Write,Bash")
@@ -284,18 +288,14 @@ def add(name: str, prompt: str | None, prompt_file: str | None, model: str | Non
     elif prompt:
         body = prompt
     r = roles.load(name) or roles.Role(name=name)
-    if body:
-        r.prompt = body.strip()
-    if model:
-        r.model = model
-    if effort:
-        r.effort = effort
-    if wake:
-        r.wake_on = wake
-    if perm:
-        r.permission_mode = perm
-    if tools:
-        r.allowed_tools = [t.strip() for t in tools.split(",") if t.strip()]
+    roles.merge_update(r, {
+        "prompt": body.strip() if body else None,
+        "model": model,
+        "effort": effort,
+        "wake_on": wake,
+        "permission_mode": perm,
+        "allowed_tools": [t.strip() for t in tools.split(",") if t.strip()] if tools else None,
+    })
     if not r.prompt:
         click.echo("必须给 --prompt 或 --prompt-file（首次创建角色需要系统提示词）", err=True)
         raise SystemExit(2)

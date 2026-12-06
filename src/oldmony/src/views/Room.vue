@@ -1,12 +1,14 @@
 <script setup lang="ts">
 import { computed, onBeforeUnmount, onMounted, ref } from 'vue'
 import { api, subscribe } from '../api/client'
-import type { Member, Message, Status, Turn, WorkFile } from '../types'
+import type { Member, Message, Status, WorkFile } from '../types'
+
+// 与后端 config.HUMAN_SENDER 默认值一致：界面靠它区分老板发言与员工发言
+const HUMAN = '老板'
 
 const msgs = ref<Message[]>([])
 const draft = ref('')
 const status = ref<Status | null>(null)
-const running = ref<Turn[]>([])
 const files = ref<WorkFile[]>([])
 const live = ref(false)
 const sending = ref(false)
@@ -14,6 +16,7 @@ const error = ref('')
 
 let stop: (() => void) | null = null
 let poll: number | null = null
+let scrollQueued = false
 const log = ref<HTMLElement | null>(null)
 
 const byId = new Set<string>()
@@ -25,7 +28,10 @@ function push(m: Message) {
     const gone = msgs.value.splice(0, msgs.value.length - 400)
     gone.forEach((g) => byId.delete(g.id))
   }
+  if (scrollQueued) return // 同帧内多条消息共用一次滚动
+  scrollQueued = true
   requestAnimationFrame(() => {
+    scrollQueued = false
     if (log.value) log.value.scrollTop = log.value.scrollHeight
   })
 }
@@ -33,23 +39,39 @@ function push(m: Message) {
 function cls(m: Message) {
   if (m.kind === 'error') return 'err'
   if (m.kind === 'sys') return 'sys'
-  return m.sender === '老板' ? 'human' : 'ai'
+  return m.sender === HUMAN ? 'human' : 'ai'
 }
 const time = (ts: string) => ts.slice(11, 19)
+const partsCache = new Map<string, { t: string; at: boolean }[]>()
 function parts(text: string) {
-  // 高亮 @角色名
-  return text.split(/(@[\w一-鿿-]+)/g).map((p) => ({ t: p, at: p.startsWith('@') }))
+  // 高亮 @角色名：同一段文本随每次状态刷新重复渲染，切一次存下来即可
+  let p = partsCache.get(text)
+  if (!p) {
+    p = text.split(/(@[\w一-鿿-]+)/g).map((t) => ({ t, at: t.startsWith('@') }))
+    if (partsCache.size > 600) partsCache.clear()
+    partsCache.set(text, p)
+  }
+  return p
 }
 
 async function refreshStatus() {
   try {
-    const s = await api.status()
+    const [s, w] = await Promise.all([api.status(), api.workdir()])
     status.value = s
-    running.value = s.running
-    files.value = (await api.workdir()).files
+    files.value = w.files
   } catch {
     /* 后端没起，界面上已提示离线 */
   }
+}
+
+// 接力高峰期 SSE 连着来消息：合并成一次刷新
+let statusDue: number | null = null
+function refreshSoon() {
+  if (statusDue !== null) return
+  statusDue = window.setTimeout(() => {
+    statusDue = null
+    void refreshStatus()
+  }, 300)
 }
 
 async function say(text: string) {
@@ -92,7 +114,7 @@ onMounted(async () => {
   stop = subscribe(
     (m) => {
       push(m)
-      if (m.kind !== 'msg' || m.sender !== '老板') refreshStatus()
+      if (m.kind !== 'msg' || m.sender !== HUMAN) refreshSoon()
     },
     () => {
       // 断线 → 离线，轮询兜底
@@ -114,12 +136,14 @@ onMounted(async () => {
 onBeforeUnmount(() => {
   stop?.()
   if (poll) clearInterval(poll)
+  if (statusDue !== null) clearTimeout(statusDue)
 })
 
 const members = computed(() => status.value?.members ?? [])
+const running = computed(() => status.value?.running ?? [])
 const supLive = computed(() => status.value?.supervisor_live ?? false)
 
-const ST: Record<string, { t: string; c: string }> = {
+const ST: Record<Member['status'], { t: string; c: string }> = {
   working: { t: '思考中', c: 'work' },
   queued: { t: '排队中', c: 'queue' },
   cooldown: { t: '退避冷却', c: 'cool' },
@@ -128,22 +152,27 @@ const ST: Record<string, { t: string; c: string }> = {
   offline: { t: '调度器未启动', c: 'off' },
   unknown: { t: '未知', c: 'off' },
 }
-const st = (s: string) => ST[s] ?? ST.unknown
+const st = (s: Member['status']) => ST[s]
 
-/** 这条消息谁读到了：员工游标 >= 消息 seq 即为已读（发送者自己不算） */
-function readers(m: Message) {
-  if (!m.seq) return []
-  return members.value
-    .filter((x) => x.name !== m.sender && x.read_seq >= m.seq)
-    .map((x) => x.name)
-}
-/** 还没读到这条的同事 */
-function pending(m: Message) {
-  if (!m.seq) return []
-  return members.value
-    .filter((x) => x.name !== m.sender && x.read_seq < m.seq)
-    .map((x) => x.name)
-}
+/** 已读回执：游标 >= 消息 seq 即已读（发送者自己不算）。整表一次算好，别每行渲染都筛一遍 members */
+const receipts = computed(() => {
+  const bySeq = new Map<number, { read: string[]; unread: string[] }>()
+  if (!members.value.length) return bySeq
+  for (const m of msgs.value) {
+    if (!m.seq || m.kind !== 'msg') continue
+    const read: string[] = []
+    const unread: string[] = []
+    for (const x of members.value) {
+      if (x.name === m.sender) continue
+      const hit = x.read_seq >= m.seq ? read : unread
+      hit.push(x.name)
+    }
+    bySeq.set(m.seq, { read, unread })
+  }
+  return bySeq
+})
+const NO_RECEIPT = { read: [], unread: [] }
+const receipt = (m: Message) => receipts.value.get(m.seq) ?? NO_RECEIPT
 const ago = (ts: string) => {
   if (!ts) return '从没说过话'
   const s = (Date.now() - new Date(ts).getTime()) / 1000
@@ -177,11 +206,9 @@ function barWidth(x: Member) {
             <span v-for="(p, i) in parts(m.body)" :key="i" :class="{ at: p.at }">{{ p.t }}</span>
           </div>
           <div v-if="m.kind === 'msg' && members.length" class="receipt">
-            <template v-if="readers(m).length">
-              <span class="rd" :title="'已读：' + readers(m).join('、')">✓ {{ readers(m).join(' ') }}</span>
-            </template>
-            <span v-if="pending(m).length" class="unr">未读 {{ pending(m).join(' ') }}</span>
-            <span v-if="!readers(m).length && !pending(m).length" class="unr">—</span>
+            <span v-if="receipt(m).read.length" class="rd" :title="'已读：' + receipt(m).read.join('、')">✓ {{ receipt(m).read.join(' ') }}</span>
+            <span v-if="receipt(m).unread.length" class="unr">未读 {{ receipt(m).unread.join(' ') }}</span>
+            <span v-if="!receipt(m).read.length && !receipt(m).unread.length" class="unr">—</span>
           </div>
         </div>
       </div>

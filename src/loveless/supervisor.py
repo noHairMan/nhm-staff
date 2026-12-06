@@ -20,10 +20,6 @@ from concurrent.futures import ThreadPoolExecutor
 from . import bus, config, roles, worker
 
 
-def extract_mentions(text: str, roster: list[str]) -> list[str]:
-    return roles.extract_mentions(text, roster)
-
-
 class Supervisor:
     def __init__(self, room: str | None = None) -> None:
         self.room = room or config.ROOM
@@ -35,7 +31,6 @@ class Supervisor:
         self.stop = threading.Event()
         self.seen_id: str | None = bus.last_id(self.room)
         self.last_activity = time.time()
-        self.stats = {"turns": 0, "cost_usd": 0.0}
         self.pool = ThreadPoolExecutor(
             max_workers=max(1, config.MAX_CONCURRENCY), thread_name_prefix="turn"
         )
@@ -72,36 +67,36 @@ class Supervisor:
         if not new:
             return 0
         self.seen_id = new[-1].id
-        roster = roles.list_names()
-        leaders = [n for n in roster if (r := roles.load(n)) and r.is_leader and r.auto_start]
+        # registry() 按 mtime 缓存：主循环每秒跳一次，逐条消息 load()+parse 纯属浪费
+        reg = roles.registry()
+        roster = list(reg)
+        leaders = [n for n, r in reg.items() if r.is_leader and roles.wakeable(r)]
 
         for m in new:
-            if m.sender == "老板" or m.meta.get("human"):
+            if m.sender == config.HUMAN_SENDER or m.meta.get("human"):
                 chain = 0
                 self.last_activity = time.time()
-                targets = extract_mentions(m.body, roster)
+                targets = roles.extract_mentions(m.body, roster)
                 if m.meta.get("mentions"):
                     targets = [t for t in m.meta["mentions"] if t in roster]
                 if not targets:
                     targets = leaders or roster
                 for w in targets:
-                    r = roles.load(w)
-                    if r and r.auto_start and r.wake_on != "off":
+                    if roles.wakeable(reg.get(w)):
                         self.enqueue(w, f"{m.sender}发言", chain + 1)
             else:
                 chain = int(m.meta.get("chain", 0))
                 if chain >= config.MAX_CHAIN:
                     bus.post(
-                        self.room, "系统",
+                        self.room, config.SYSTEM_SENDER,
                         f"接力已到 {config.MAX_CHAIN} 层上限，自动推进暂停；老板发话即可继续。",
                         "sys", {"chain": 0},
                     )
                     continue
-                for w in (m.meta.get("mentions") or extract_mentions(m.body, roster)):
+                for w in (m.meta.get("mentions") or roles.extract_mentions(m.body, roster)):
                     if w == m.sender or w not in roster:
                         continue
-                    r = roles.load(w)
-                    if r and r.auto_start and r.wake_on != "off":
+                    if roles.wakeable(reg.get(w)):
                         self.enqueue(w, f"{m.sender} 点名", chain + 1)
                 # wake_on='*' 的角色（通常是 leader）监督每一条员工发言
                 for w in leaders:
@@ -116,11 +111,9 @@ class Supervisor:
         if idle < config.HEARTBEAT_MIN * 60:
             return
         self.last_activity = time.time()
-        roster = roles.list_names()
-        leaders = [n for n in roster if (r := roles.load(n)) and r.is_leader
-                   and r.auto_start and r.wake_on != "off"]
-        eligible = [n for n in roster if (r := roles.load(n))
-                    and r.auto_start and r.wake_on != "off"]
+        reg = roles.registry()
+        leaders = [n for n, r in reg.items() if r.is_leader and roles.wakeable(r)]
+        eligible = [n for n, r in reg.items() if roles.wakeable(r)]
         for w in (leaders or eligible)[:1]:
             self.enqueue(w, f"心跳自查（已闲置 {idle / 60:.0f} 分钟）", 1)
 
@@ -129,34 +122,39 @@ class Supervisor:
         """开机补跑：上次失败/退出留下的未读消息不会自己触发唤醒
         （dispatch 只认新到的消息），这里主动把有积压的员工排一次队。"""
         n = 0
-        for name in roles.list_names():
-            r = roles.load(name)
-            if r is None or not r.auto_start or r.wake_on == "off":
+        for r in roles.registry().values():
+            if not roles.wakeable(r):
                 continue
-            backlog = [m for m in bus.since(self.room, bus.get_cursor(self.room, name))
-                       if m.sender != name and m.kind == "msg"]
+            backlog = [m for m in bus.since(self.room, bus.get_cursor(self.room, r.name))
+                       if m.sender != r.name and m.kind == "msg"]
             if backlog:
-                self.enqueue(name, f"开机补跑（{len(backlog)} 条未读）", 1)
+                self.enqueue(r.name, f"开机补跑（{len(backlog)} 条未读）", 1)
                 n += 1
         if n:
-            bus.post(self.room, "系统",
+            bus.post(self.room, config.SYSTEM_SENDER,
                      f"发现 {n} 个员工有未读积压，已自动补跑（不用重发指令）。", "sys")
         return n
 
     def run(self, once: bool = False) -> None:
         stale = bus.reap_stale_turns()
         if stale:
-            bus.post(self.room, "系统", f"已回收 {stale} 个上一次异常退出留下的轮次。", "sys")
-        if not roles.list_names():
-            bus.post(self.room, "系统",
+            bus.post(self.room, config.SYSTEM_SENDER,
+                     f"已回收 {stale} 个上一次异常退出留下的轮次。", "sys")
+        names = roles.list_names()
+        if not names:
+            bus.post(self.room, config.SYSTEM_SENDER,
                      "还没有任何角色包。跑 `uv run loveless add 角色名` 或打开网页新增。", "sys")
         else:
-            bus.post(self.room, "系统",
-                     f"调度器上线：房间 {self.room}，员工 {', '.join(roles.list_names())}，"
+            bus.post(self.room, config.SYSTEM_SENDER,
+                     f"调度器上线：房间 {self.room}，员工 {', '.join(names)}，"
                      f"并发 {config.MAX_CONCURRENCY}，接力上限 {config.MAX_CHAIN} 层。", "sys")
         self.catch_up()
+        next_beat = 0.0
         while not self.stop.is_set():
-            bus.beat()
+            # 判活阈值 20s，心跳每 5s 写一次就够——省掉主循环每秒一次 SQLite 写
+            if time.time() >= next_beat:
+                bus.beat()
+                next_beat = time.time() + 5.0
             self.dispatch()
             self._due_retries()
             self.heartbeat()
@@ -187,9 +185,6 @@ class Supervisor:
                 bus.set_member_state(self.room, who, "idle", "角色已删除")
                 return
             res = worker.run_turn(role, self.room, roles.list_names(), trigger, chain=chain)
-            with self.lock:
-                self.stats["turns"] += 1
-                self.stats["cost_usd"] += float(res.get("cost_usd") or 0)
             self.last_activity = time.time()
             if res["state"] in ("failed", "timeout"):
                 # 排一次冷却后的补跑（429 会给出建议等待秒数）。
@@ -202,7 +197,8 @@ class Supervisor:
             else:
                 bus.set_member_state(self.room, who, "idle", res["state"])
         except Exception as e:  # 编排层兜底：一个员工炸掉不该拖死整个群聊
-            bus.post(self.room, "系统", f"{who} 轮次异常：{type(e).__name__}: {e}", "error")
+            bus.post(self.room, config.SYSTEM_SENDER,
+                     f"{who} 轮次异常：{type(e).__name__}: {e}", "error")
         finally:
             with self.lock:
                 self.queued.discard(who)

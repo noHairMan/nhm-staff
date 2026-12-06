@@ -50,13 +50,11 @@ export interface Turn {
 export interface Member {
   name: string
   status: 'working' | 'queued' | 'cooldown' | 'waiting' | 'idle' | 'offline' | 'unknown'
-  raw_state: string
   detail: string
   read_seq: number
   unread: number
   has_cursor: boolean
   last_spoke: string
-  first_unread_ts: string
 }
 
 export interface Status {

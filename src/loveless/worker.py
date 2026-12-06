@@ -11,14 +11,12 @@ from __future__ import annotations
 
 import json
 import os
-import re
 import subprocess
 import threading
 import time
 
 from . import bus, config, roles
 
-_MENTION = re.compile(r"@([\w一-鿿][\w一-鿿\-]*)")
 _throttle = threading.Lock()
 _last_call = 0.0
 
@@ -46,8 +44,9 @@ def build_prompt(room: str, new_msgs: list[bus.Message]) -> str:
 def system_prompt(role: roles.Role, roster: list[str]) -> str:
     return (role.prompt.rstrip()
             + "\n\n"
-            + config.PROTOCOL.format(room=config.ROOM, roster=", ".join(roster),
-                                     workdir=str(config.WORK_DIR)))
+            + roles.PROTOCOL.format(room=config.ROOM, roster=", ".join(roster),
+                                    workdir=str(config.WORK_DIR),
+                                    sender=config.HUMAN_SENDER))
 
 
 def _last_result_json(raw: str) -> dict | None:
@@ -109,11 +108,18 @@ def _build_args(role: roles.Role, roster: list[str], sid_saved: str) -> list[str
     return args
 
 
+def _finish_failed(turn_id: str, room: str, who: str, state: str, err: str, *,
+                   note: str, session_id: str = "", cost: float = 0.0) -> dict:
+    """失败统一收尾：轮次落库 + 群里报 error。游标不推进，消息保持未读，下次唤醒自动补投。"""
+    bus.turn_end(turn_id, state, session_id=session_id, cost=cost, error=err)
+    bus.post(room, config.SYSTEM_SENDER, f"{who} {note}", "error",
+             {"turn_id": turn_id, "chain": 0})
+    return {"state": state, "reply": "", "mentions": [], "cost_usd": 0.0, "error": err}
+
+
 def run_turn(role: roles.Role, room: str, roster: list[str], trigger: str,
              chain: int = 0) -> dict:
     """执行一轮。返回 {state, reply, mentions, cost_usd, session_id, error}。"""
-    env_cfg = config.load_dotenv()
-
     new = [m for m in bus.since(room, bus.get_cursor(room, role.name)) if m.sender != role.name]
     if not new:
         tail = bus.last_id(room) or ""
@@ -128,9 +134,7 @@ def run_turn(role: roles.Role, room: str, roster: list[str], trigger: str,
     args = _build_args(role, roster, sid_saved)
 
     turn_id = bus.turn_start(room, role.name, trigger)
-    env = dict(os.environ)
-    for k, v in env_cfg.items():
-        env.setdefault(k, v)
+    env = dict(os.environ)   # config 导入时已把 .env 灌进 os.environ，不必再读一遍
 
     err = ""
     for attempt in range(1, config.RETRIES + 1):
@@ -146,15 +150,12 @@ def run_turn(role: roles.Role, room: str, roster: list[str], trigger: str,
             if attempt < config.RETRIES:
                 time.sleep(config.RETRY_BASE * attempt)
                 continue
-            bus.turn_end(turn_id, "timeout", error=err)
-            bus.post(room, "系统", f"{role.name} 本轮超时（{err}），消息未丢，下次唤醒会重试。",
-                     "error", {"turn_id": turn_id, "chain": 0})
-            return {"state": "timeout", "reply": "", "mentions": [], "cost_usd": 0.0, "error": err}
+            return _finish_failed(turn_id, room, role.name, "timeout", err,
+                                  note=f"本轮超时（{err}），消息未丢，下次唤醒会重试。")
         except FileNotFoundError:
             err = "claude 可执行文件未找到，请确认已安装并加入 PATH"
-            bus.turn_end(turn_id, "failed", error=err)
-            bus.post(room, "系统", f"{role.name} 无法启动：{err}", "error", {"chain": 0})
-            return {"state": "failed", "reply": "", "mentions": [], "cost_usd": 0.0, "error": err}
+            return _finish_failed(turn_id, room, role.name, "failed", err,
+                                  note=f"无法启动：{err}")
 
         raw = (proc.stdout or "").strip()
         with (config.LOG_DIR / f"{role.name}.log").open("a", encoding="utf-8") as f:
@@ -183,11 +184,9 @@ def run_turn(role: roles.Role, room: str, roster: list[str], trigger: str,
 
     if data is None or err:
         # 失败：游标不动，消息保持未读，下次唤醒自动补投
-        bus.turn_end(turn_id, "failed", session_id=sid_saved,
-                     cost=float((data or {}).get("total_cost_usd") or 0), error=err)
-        bus.post(room, "系统", f"{role.name} 本轮失败：{err}", "error",
-                 {"turn_id": turn_id, "chain": 0})
-        return {"state": "failed", "reply": "", "mentions": [], "cost_usd": 0.0, "error": err}
+        return _finish_failed(turn_id, room, role.name, "failed", err,
+                              note=f"本轮失败：{err}", session_id=sid_saved,
+                              cost=float((data or {}).get("total_cost_usd") or 0))
 
     sid = data.get("session_id") or sid_saved
     if sid:
@@ -195,7 +194,7 @@ def run_turn(role: roles.Role, room: str, roster: list[str], trigger: str,
     reply = (data.get("result") or "").strip()
     cost = float(data.get("total_cost_usd") or 0)
     bus.set_cursor(room, role.name, last_seen)
-    mentions = sorted({m for m in _MENTION.findall(reply) if m in roster and m != role.name})
+    mentions = roles.mentions_of_reply(reply, roster, role.name)
     bus.turn_end(turn_id, "done", session_id=sid, cost=cost)
 
     noop = reply.upper().strip(". ") == "NOOP"

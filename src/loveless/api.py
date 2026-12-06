@@ -8,8 +8,9 @@ from __future__ import annotations
 
 import asyncio
 import json
-import re
 from datetime import datetime, timezone
+from os import scandir
+from pathlib import Path
 
 from fastapi import FastAPI, HTTPException, Query
 from fastapi.middleware.cors import CORSMiddleware
@@ -18,18 +19,18 @@ from pydantic import BaseModel, Field
 
 from . import bus, config, roles
 
-_NAME_RE = re.compile(r"^[\w一-鿿][\w一-鿿\-]{0,31}$")
-
 
 def _ok(**kw) -> dict:
     return {"ok": True, **kw}
 
 
-# 调度器心跳超过这个秒数就认为它没在跑（主循环每 ~1s 跳一次）
-SUPERVISOR_LIVE_S = 20.0
+def _rel(p: Path, root: Path) -> str:
+    """展示用相对路径（斜杠分隔）；不在 root 下就原样给绝对路径。"""
+    q = p.relative_to(root) if p.is_relative_to(root) else p
+    return str(q).replace("\\", "/")
 
 
-def members_payload() -> dict:
+def members_payload() -> dict[str, object]:
     """每个员工的「在不在干活 + 读到哪了」汇总。
 
     状态来源分两层，互不混淆：
@@ -42,14 +43,13 @@ def members_payload() -> dict:
     reads = bus.read_states(config.ROOM, names)
     latest = bus.latest_seq(config.ROOM)
     age = bus.supervisor_age()
-    sup_live = age is not None and age <= SUPERVISOR_LIVE_S
+    sup_live = age is not None and age <= bus.SUPERVISOR_LIVE_S
 
     out = []
     for n in names:
         st = states.get(n, {})
         live = st.get("state", "unknown")
-        r = reads.get(n, {"read_seq": 0, "unread": 0, "has_cursor": False,
-                          "last_spoke": "", "first_unread_ts": ""})
+        r = reads.get(n, {"read_seq": 0, "unread": 0, "has_cursor": False, "last_spoke": ""})
         if not sup_live:
             # 调度器停了：queue_state 里残留的 running/queued 都是过期信息，不能当真
             shown = "offline"
@@ -66,13 +66,11 @@ def members_payload() -> dict:
         out.append({
             "name": n,
             "status": shown,             # 给前端显示的最终判定
-            "raw_state": live,           # 调度器原始上报，排查用
             "detail": st.get("detail", ""),
             "read_seq": r["read_seq"],
             "unread": r["unread"],
             "has_cursor": r["has_cursor"],
             "last_spoke": r["last_spoke"],
-            "first_unread_ts": r["first_unread_ts"],
         })
     return {"supervisor_live": sup_live, "supervisor_age": age,
             "latest_seq": latest, "members": out}
@@ -80,7 +78,7 @@ def members_payload() -> dict:
 
 class SayBody(BaseModel):
     text: str = Field(min_length=1, max_length=20000)
-    sender: str = "老板"
+    sender: str | None = None        # 缺省用 config.HUMAN_SENDER
     mentions: list[str] | None = None
 
 
@@ -102,10 +100,7 @@ def create_app() -> FastAPI:
     app = FastAPI(title="loveless", version="0.1.0", docs_url="/api/docs", openapi_url="/api/openapi.json")
     app.add_middleware(
         CORSMiddleware,
-        allow_origins=[
-            "http://localhost:5173", "http://127.0.0.1:5173",   # Vite 默认
-            "http://localhost:4173", "http://127.0.0.1:4173",   # vite preview
-        ],
+        allow_origins=config.cors_origins(),
         allow_methods=["*"],
         allow_headers=["*"],
     )
@@ -147,69 +142,43 @@ def create_app() -> FastAPI:
         roster = roles.list_names()
         mentioned = [m for m in (body.mentions or []) if m in roster] or \
             roles.extract_mentions(text, roster)
-        m = bus.post(config.ROOM, body.sender or "老板", text, "msg",
-                     {"human": True, "mentions": mentioned})
+        m = bus.post_human(text, sender=body.sender, mentions=mentioned)
         return _ok(id=m.id, mentions=mentioned)
 
     # ---- 角色包 --------------------------------------------------
     @app.get("/api/roles")
     def list_roles() -> dict:
-        out = []
-        for n, r in roles.load_all().items():
-            out.append({
-                "name": r.name, "model": r.model, "effort": r.effort,
-                "permission_mode": r.permission_mode, "wake_on": r.wake_on,
-                "auto_start": r.auto_start, "allowed_tools": r.allowed_tools,
-                "mcp_config": r.mcp_config, "plugin_dirs": r.plugin_dirs,
-                "max_turns": r.max_turns, "prompt": r.prompt,
-                "cursor_seen": bus.get_cursor(config.ROOM, r.name) is not None,
-            })
+        out = [{**roles.to_dict(r),
+                "cursor_seen": bus.get_cursor(config.ROOM, r.name) is not None}
+               for r in roles.load_all().values()]
         return _ok(roles=out)
-
-    @app.get("/api/roles/{name}")
-    def get_role(name: str) -> dict:
-        if not _NAME_RE.match(name):
-            raise HTTPException(400, "角色名非法")
-        r = roles.load(name)
-        if r is None:
-            raise HTTPException(404, "no such role")
-        return _ok(role={"name": r.name, "prompt": r.prompt, "model": r.model,
-                         "effort": r.effort, "permission_mode": r.permission_mode,
-                         "wake_on": r.wake_on, "auto_start": r.auto_start,
-                         "allowed_tools": r.allowed_tools, "mcp_config": r.mcp_config,
-                         "plugin_dirs": r.plugin_dirs, "max_turns": r.max_turns})
 
     @app.put("/api/roles/{name}")
     def put_role(name: str, body: RoleBody) -> dict:
-        if not _NAME_RE.match(name):
+        if not roles.name_ok(name):
             raise HTTPException(400, "角色名只能用中英文/数字/-/_")
-        r = roles.load(name) or roles.Role(name=name)
-        for f in ("prompt", "model", "effort", "permission_mode", "wake_on",
-                  "mcp_config", "auto_start", "max_turns", "allowed_tools", "plugin_dirs"):
-            v = getattr(body, f)
-            if v is not None:
-                setattr(r, f, v)
+        r = roles.merge_update(roles.load(name) or roles.Role(name=name), body.model_dump())
         if not r.prompt.strip():
             raise HTTPException(400, "prompt 不能为空")
-        if r.permission_mode not in ("manual", "acceptEdits", "auto", "bypassPermissions"):
-            raise HTTPException(400, "permission_mode 非法")
-        if r.wake_on not in ("@me", "*", "off"):
-            raise HTTPException(400, "wake_on 只能是 @me / * / off")
+        if r.permission_mode not in roles.PERMISSION_MODES:
+            raise HTTPException(400, f"permission_mode 只能 {' / '.join(roles.PERMISSION_MODES)}")
+        if r.wake_on not in roles.WAKE_ONS:
+            raise HTTPException(400, f"wake_on 只能 {' / '.join(roles.WAKE_ONS)}")
         p = roles.save(r)
-        bus.post(config.ROOM, "系统", f"角色包已更新：{name}（model={r.model}, wake_on={r.wake_on}）",
+        bus.post(config.ROOM, config.SYSTEM_SENDER,
+                 f"角色包已更新：{name}（model={r.model}, wake_on={r.wake_on}）",
                  "sys", {"role": name})
-        rel = p if not p.is_relative_to(config.ROOT) else p.relative_to(config.ROOT)
-        return _ok(path=str(rel).replace("\\", "/"))
+        return _ok(path=_rel(p, config.ROOT))
 
     @app.delete("/api/roles/{name}")
     def del_role(name: str) -> dict:
-        if not _NAME_RE.match(name):
+        if not roles.name_ok(name):
             raise HTTPException(400, "角色名非法")
         p = roles.path_for(name)
         if not p.is_file():
             raise HTTPException(404, "no such role")
         p.unlink()
-        bus.post(config.ROOM, "系统", f"角色已移除：{name}", "sys")
+        bus.post(config.ROOM, config.SYSTEM_SENDER, f"角色已移除：{name}", "sys")
         return _ok(name=name)
 
     # ---- 运行状态 / 控制 ----------------------------------------
@@ -227,50 +196,45 @@ def create_app() -> FastAPI:
             **members_payload(),
         )
 
-    @app.get("/api/members")
-    def members() -> dict:
-        """每个员工：正在干什么（排队/思考/冷却/空闲）、读到第几条、还欠几条没处理。"""
-        return _ok(**members_payload())
-
-    @app.get("/api/turns")
-    def turns(limit: int = Query(50, ge=1, le=500)) -> dict:
-        return _ok(turns=bus.recent_turns(limit))
-
     @app.post("/api/wake")
     def wake(name: str | None = None, note: str = "") -> dict:
-        """手动点名：以老板身份发一条消息，supervisor 下一轮扫描即唤醒。"""
+        """手动点名：以老板身份发一条消息，名单直接写进 meta，调度器照单唤醒。"""
         roster = roles.list_names()
         if name and name not in roster:
             raise HTTPException(404, "no such role")
         targets = [name] if name else roster
         text = note.strip() or "请汇报当前进展与下一步。"
-        if not text.startswith("@"):
-            text = " ".join(f"@{t}" for t in targets) + " " + text
-        m = bus.post(config.ROOM, "老板", text, "msg",
-                     {"human": True, "mentions": roles.extract_mentions(text, targets)})
+        m = bus.post_human(text, mentions=targets)
         return _ok(id=m.id, targets=targets)
 
     @app.get("/api/workdir")
     def workdir() -> dict:
-        """看员工到底产出了什么（只列工作目录，浅层）。"""
+        """看员工到底产出了什么（只列工作目录）。
+
+        目录级剪枝：隐藏目录 / node_modules / __pycache__ 整个不进栈——
+        原先 rglob("*") 会先把它们内部每个条目都枚举出来再丢弃。
+        """
         root = config.WORK_DIR
-        items = []
+        items: list[dict] = []
         if root.is_dir():
-            for p in sorted(root.rglob("*")):
-                rel = p.relative_to(root)
-                if any(part.startswith(".") or part in ("node_modules", "__pycache__")
-                       for part in rel.parts):
-                    continue          # 隐藏目录/依赖目录不算员工产出
-                if p.is_file():
-                    st = p.stat()
-                    items.append({
-                        "path": str(rel).replace("\\", "/"),
-                        "size": st.st_size,
-                        "mtime": datetime.fromtimestamp(st.st_mtime, tz=timezone.utc)
-                        .isoformat(timespec="seconds"),
-                    })
-                    if len(items) >= 400:
-                        break
+            dirs = [root]
+            while dirs and len(items) < 400:
+                with scandir(dirs.pop()) as it:
+                    for e in sorted(it, key=lambda x: x.name):
+                        if e.name.startswith(".") or e.name in ("node_modules", "__pycache__"):
+                            continue
+                        if e.is_dir():
+                            dirs.append(Path(e.path))
+                        elif e.is_file():
+                            st = e.stat()
+                            items.append({
+                                "path": _rel(Path(e.path), root),
+                                "size": st.st_size,
+                                "mtime": datetime.fromtimestamp(st.st_mtime, tz=timezone.utc)
+                                .isoformat(timespec="seconds"),
+                            })
+                            if len(items) >= 400:
+                                break
         return _ok(root=str(root), files=items)
 
     return app

@@ -61,9 +61,20 @@ CREATE TABLE IF NOT EXISTS queue_state (
   updated  TEXT NOT NULL,
   PRIMARY KEY (room, who)
 );
+
+-- 状态接口每次都要扫 turns（找 running + 汇总），没索引就是全表扫。
+CREATE INDEX IF NOT EXISTS ix_turns_state   ON turns(state);
+CREATE INDEX IF NOT EXISTS ix_turns_started ON turns(started_at);
+
+-- since()/read_states() 按 room + rowid 区间取消息，room 没索引会退化成全表扫。
+CREATE INDEX IF NOT EXISTS ix_messages_room ON messages(room);
 """
 
-SCHEMA_VERSION = "2"   # 新增表由 _SCHEMA 的 IF NOT EXISTS 幂等建出，不必重建库
+SCHEMA_VERSION = "2"   # 新增表/索引由 _SCHEMA 的 IF NOT EXISTS 幂等建出，不必重建库
+
+# 调度器判活阈值：写入方（beat）与读取方（supervisor_live）都在本模块，阈值不外流。
+# 主循环每 ~1s 跳一次，20s 没跳就是没在跑。
+SUPERVISOR_LIVE_S = 20.0
 
 _LOCK = threading.Lock()
 _conn: sqlite3.Connection | None = None
@@ -163,7 +174,7 @@ def _row_msg(r: sqlite3.Row) -> Message:
     except (json.JSONDecodeError, TypeError):
         meta = {}
     return Message(r["id"], r["room"], r["sender"], r["kind"], r["body"], meta, r["ts"],
-                   r["seq"] if "seq" in r.keys() else 0)
+                   int(r["seq"]))      # 调用方一律 SELECT rowid AS seq
 
 
 def last_id(room: str) -> str | None:
@@ -188,7 +199,10 @@ def get_cursor(room: str, who: str) -> str | None:
 
 
 def cursor_seqs(room: str) -> dict[str, int]:
-    """每个员工读到了第几号消息；没游标（从没被唤醒过）记 0。"""
+    """每个员工读到了第几号消息；没游标（从没被唤醒过）记 0。
+
+    游标 → rowid 的映射只有这一处，read_states 也复用它。
+    """
     with _LOCK:
         rows = db().execute("""
             SELECT c.who AS who,
@@ -202,29 +216,30 @@ def read_states(room: str, names: list[str]) -> dict[str, dict]:
     """已读/未读一览：每人读到第几号、还欠几条别人的发言、上次说话时间。
 
     只统计 kind='msg'（sys/error 播报不算待办），最近 2000 条内计算——群聊状态接口用。
+    一次遍历算出全部计数（原先每人两趟列表推导 + 一趟 reversed）。
     """
+    seqs = cursor_seqs(room)
     with _LOCK:
-        c = db()
-        seqs = {r["who"]: int(r["seq"]) for r in c.execute(
-            "SELECT c.who AS who, COALESCE((SELECT m.rowid FROM messages m WHERE m.id=c.last_id), 0) "
-            "AS seq FROM cursors c WHERE c.room=?", (room,))}
-        tail = [(int(r["seq"]), r["sender"], r["ts"]) for r in c.execute(
-            "SELECT rowid AS seq, sender, ts FROM messages WHERE room=? AND kind='msg' "
-            "ORDER BY rowid DESC LIMIT 2000", (room,))][::-1]
+        rows = db().execute(
+            "SELECT rowid AS seq, sender FROM messages WHERE room=? AND kind='msg' "
+            "ORDER BY rowid DESC LIMIT 2000", (room,)).fetchall()
+        spoke = {r["sender"]: r["ts"] for r in db().execute(
+            "SELECT sender, MAX(ts) AS ts FROM messages WHERE room=? AND kind='msg' "
+            "GROUP BY sender", (room,))}
+    tail = [(int(r["seq"]), r["sender"]) for r in rows][::-1]   # 正序，只留最近 2000 条
 
     out: dict[str, dict] = {}
     for name in names:
         read = seqs.get(name, 0)
-        pending = [s for s in tail if s[0] > read and s[1] != name]
-        mine = [s for s in tail if s[0] > read and s[1] == name]
-        spoke = next((s[2] for s in reversed(tail) if s[1] == name), "")
+        unread = 0
+        for seq, sender in tail:
+            if seq > read and sender != name:
+                unread += 1
         out[name] = {
             "read_seq": read,
             "has_cursor": name in seqs,
-            "unread": len(pending),
-            "first_unread_ts": pending[0][2] if pending else "",
-            "last_spoke": spoke,
-            "seen_own": len(mine),
+            "unread": unread,
+            "last_spoke": spoke.get(name, ""),
         }
     return out
 
@@ -248,6 +263,23 @@ def supervisor_age() -> float | None:
     except (ValueError, TypeError):
         return None
     return max(0.0, (datetime.now(timezone.utc) - t).total_seconds())
+
+
+def supervisor_live() -> bool:
+    """调度器是否在跑：判活口径由心跳的写入方给出，消费方（状态接口）直接用。"""
+    age = supervisor_age()
+    return age is not None and age <= SUPERVISOR_LIVE_S
+
+
+def post_human(text: str, sender: str | None = None, room: str | None = None,
+               mentions: list[str] | None = None) -> Message:
+    """以「人」的身份往群里发一条。api 的 /api/say、/api/wake 与 cli 的 say 共用这一处。
+
+    mentions 由调用方算好传入（本模块是存储层，不反向依赖角色域的提及文法）；
+    写进 meta 后调度器直接照单唤醒，不再靠拼 @ 前缀再解析回来。
+    """
+    return post(room or config.ROOM, sender or config.HUMAN_SENDER, text, "msg",
+                {"human": True, "mentions": mentions or []})
 
 
 def set_member_state(room: str, who: str, state: str, detail: str = "") -> None:
@@ -319,21 +351,9 @@ def reap_stale_turns() -> int:
     return len(rows)
 
 
-def recent_turns(limit: int = 50) -> list[dict]:
-    with _LOCK:
-        rows = db().execute("SELECT * FROM turns ORDER BY started_at DESC LIMIT ?", (limit,)).fetchall()
-    return [dict(r) for r in rows]
-
-
 def totals() -> dict:
     with _LOCK:
         c = db()
         row = c.execute("SELECT COUNT(*) AS n, COALESCE(SUM(cost_usd),0) AS cost FROM turns").fetchone()
         msgs = c.execute("SELECT COUNT(*) AS n FROM messages").fetchone()["n"]
     return {"turns": row["n"], "cost_usd": round(row["cost"], 4), "messages": msgs}
-
-
-def all_cursors(room: str) -> dict[str, str]:
-    with _LOCK:
-        rows = db().execute("SELECT who, last_id FROM cursors WHERE room=?", (room,)).fetchall()
-    return {r["who"]: r["last_id"] for r in rows}

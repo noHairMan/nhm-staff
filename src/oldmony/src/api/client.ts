@@ -1,4 +1,4 @@
-import type { Message, Role, Status, Turn, WorkFile } from '../types'
+import type { Message, Role, Status, WorkFile } from '../types'
 
 // 开发时由 vite 代理到 FastAPI；生产可设 NHM_API_ORIGIN 指向后端地址
 const BASE = (import.meta.env.VITE_API_ORIGIN as string | undefined) ?? ''
@@ -26,7 +26,6 @@ export const api = {
       body: JSON.stringify({ text, sender: '老板' }),
     }),
   status: () => req<Status & { ok: boolean }>('/api/status'),
-  turns: () => req<{ ok: boolean; turns: Turn[] }>('/api/turns?limit=40'),
   roles: () => req<{ ok: boolean; roles: Role[] }>('/api/roles'),
   saveRole: (name: string, body: Partial<Role>) =>
     req<{ ok: boolean; path: string }>(`/api/roles/${encodeURIComponent(name)}`, {
