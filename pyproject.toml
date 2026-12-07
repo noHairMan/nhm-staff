@@ -6,12 +6,17 @@ requires-python = ">=3.14"
 dependencies = [
     "click>=8.1",
     "fastapi>=0.115",
+    "sqlalchemy>=2.0.36",
     "uvicorn[standard]>=0.30",
 ]
 
 [project.scripts]
 # 装好依赖后即可 `uv run loveless <子命令>`；等价旧写法 `uv run python -m loveless`。
 loveless = "loveless.cli:main"
+
+[dependency-groups]
+# 自检要直接驱动 FastAPI 端点（TestClient），httpx 是它的硬依赖，只在开发时装。
+dev = ["httpx>=0.27"]
 
 [build-system]
 requires = ["uv_build>=0.13,<0.15"]

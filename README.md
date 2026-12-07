@@ -12,8 +12,11 @@
 src/
   loveless/     后端 Python（FastAPI 只做 JSON API，不含页面）
     config.py     路径与开关（全部可用 LOVELESS_* 环境变量覆盖）
-    bus.py        SQLite 消息总线：群聊记录 + 每个员工的已读水位
-    roles.py      角色包（提示词 + 模型/权限/工具/MCP/插件 + 自己的网关与密钥），存 SQLite roles 表
+    schemas.py    数据定义（pydantic）：角色/消息/轮次等记录 + API 请求体 + API 响应体
+    models.py     表定义（SQLAlchemy ORM）：列、类型、索引，以及 行 ↔ 记录 的转换
+    db.py         连接层：一条共享连接 + 一把可重入锁、会话、建表与轻量迁移
+    bus.py        消息总线仓储：群聊记录 + 每个员工的已读水位（只有 ORM 查询，没有裸 SQL）
+    roles.py      角色包仓储与规则（提示词 + 模型/权限/工具/MCP/插件 + 自己的网关与密钥）
     worker.py     一轮 = 一次 `claude -p --resume <session>` 调用
     supervisor.py 调度器：谁该醒、接力几层、失败了怎么退避
     api.py        FastAPI（/api/messages /api/say /api/roles /api/roles/probe /api/status /api/stream ...）
@@ -22,6 +25,20 @@ src/
 roles/          角色种子 yaml（leader / dev / tester / writer）：仅首次建库时导入 + export 落点
 work/           员工实际干活的目录（产物在这里，界面右侧能看到）
 ```
+
+数据这条线分三层，谁是什么的事实源要说得清：
+
+| 想知道… | 去读 |
+|---|---|
+| 一个字段叫什么、什么类型、能不能为空、出接口长什么样 | `schemas.py` |
+| 一张表有哪些列、什么索引、老库怎么补 | `models.py`（+ `db.migrate()`） |
+| 一次请求/响应的 JSON 契约 | `api.py` 端点上的 `response_model`，或 `/api/docs` |
+| 前端类型 | `src/oldmony/src/types.ts`（有自检逐字段比对后端模型） |
+
+**给角色加一个字段 = 改两处**：`schemas.RoleBase` 加字段、`models.RoleRow` 加列。
+DDL 不再从字段反推，漏改第二处由 `t_role_fields_and_columns_stay_in_sync` 咬住；
+列本身不用手写迁移脚本——`db.migrate()` 在开库时给存量表 `ALTER ADD COLUMN`。
+
 
 ## 跑起来
 
@@ -88,9 +105,22 @@ uv run loveless selftest      # 全绿打印 n/n PASS，退出码 0
 > （`ANTHROPIC_*` 不属于这次改名范围——它一直是给 `claude` CLI 的，不是应用配置。）
 
 只测纯逻辑：记忆读写（去重 / 裁剪 / 截断文件恢复 / 并发写不丢条）、角色落库往返
-（多行 goal、`wake_on: "*"`、列表字段、老库补列迁移）、每角色网关的环境注入、接口脱敏、
-探针的状态码判定（打桩，不联网不起进程）、系统提示词拼装。它跑在临时目录里，
-不启动 claude、不联网、不碰 `.loveless/` 与 `roles/` 的真实状态。
+（多行 goal、`wake_on: "*"`、列表字段、老库补列迁移）、库层（事务回滚、只读会话拒写、
+水位锚点语义、结构版本升级不丢历史）、**每个接口的响应契约**（TestClient 直接打端点：
+键集、类型、null 口径、校验失败的 400 文案、密钥永不外泄）、
+**跨语言契约**（`types.ts` 的 interface 字段集逐个比对后端模型，前端 `r.json()` 是无校验
+cast，后端悄悄改键名只有这里会响）、每角色网关的环境注入、探针的状态码判定（打桩，不联网
+不起进程）、系统提示词拼装。它跑在临时目录里，不启动 claude、不联网、不碰 `.loveless/`
+与 `roles/` 的真实状态。
+
+## 从旧版本升级（结构 v2 → v3）
+
+`messages` 的主键从 `id TEXT` 换成了 `seq INTEGER`（就是原来的 rowid，ORM 需要自增主键）。
+第一次用新代码开库时会**原地搬表**：群聊历史、已读水位（存的是消息 id，序号没变）、
+轮次台账、角色行与密钥全部保留，跑完 `schema_version` 记为 `3`。
+真搬不动（结构对不上）才会退回"清运行数据"，且清的范围只有消息/游标/轮次/队列状态，
+`roles` 与 `meta` 从不出现在清理名单里。所以升级动作就一个：`uv sync` 然后重启。
+
 
 ## 常用环境变量
 

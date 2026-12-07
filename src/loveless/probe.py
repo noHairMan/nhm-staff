@@ -49,6 +49,19 @@ def _secrets(role: roles.Role) -> list[str]:
     return roles.secret_values(role)
 
 
+def summary(role) -> dict:
+    """"这次测的是哪套配置"——出接口的 probed 摘要只有这一份口径。
+
+    api 的忙回包/兜底也要同一份，所以它不自己再拼一遍：那边漏了 model 空值兜底、
+    也漏了 base_url 脱敏，同一个字段会从两条路给出两种值。
+    """
+    r = _as_role(role)
+    secrets = _secrets(r)
+    return {"name": r.name or "", "model": r.model or config.DEFAULT_MODEL,
+            "base_url": _mask(r.base_url, secrets),
+            "has_auth": bool(r.auth_token or r.api_key)}
+
+
 def _why(exc: BaseException) -> str:
     """异常一行话：带上类型名，否则 ConnectionResetError('') 之类只剩空串，没法排障。"""
     return f"{type(exc).__name__}: {exc}"
@@ -146,7 +159,6 @@ class _Ctx:
         return (s[:limit] + "…") if len(s) > limit else s
 
     def done(self, ok: bool, stage: str, status: int | None, detail: str) -> dict:
-        base = self.base()
         return {
             "ok": bool(ok),
             "stage": stage,
@@ -154,12 +166,7 @@ class _Ctx:
             "latency_ms": int((time.monotonic() - self.t0) * 1000),
             "detail": _mask(detail, self.secrets),
             "checked_at": bus.now_iso(),
-            "probed": {
-                "name": self.role.name or "",
-                "model": self.model,
-                "base_url": _mask(base, self.secrets),
-                "has_auth": bool(self.role.auth_token or self.role.api_key),
-            },
+            "probed": summary(self.role),
         }
 
     # ---- 一次最小化探测：打上游 /v1/messages -----------------------------------

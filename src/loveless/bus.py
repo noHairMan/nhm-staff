@@ -1,346 +1,85 @@
-"""消息总线：SQLite 群聊记录 + 每个员工的已读水位。
+"""消息总线：群聊记录 + 每个员工的已读水位 + 轮次台账。
 
-所有进程（supervisor、API、CLI 工具）都直接打开同一个库，
-SQLite WAL 模式支持多进程读写。
+存储是 ORM（models 声明表，db 管连接与迁移），本模块只剩仓储与规则：
+调用方拿到的一律是 schemas 里的 pydantic 记录，**库对象不出会话**——
+这样跨线程、跨请求都不会出现「会话早关了才去读属性」那一类问题。
 
-规矩：INSERT 一律写显式列名（历史上位置式 VALUES 加列炸过一次）。
+进程模型没变：supervisor、API、CLI 各开各的连接共写一个库文件，WAL 允许多进程读写。
 
-注：角色表不在这份 _SCHEMA 里——它由 roles.py 按 Role dataclass 自建自迁移，
-避免「加个字段要改两处」。跨模块要写库，一律用本模块的 tx()（共用同一把锁）。
+两个必须一直成立的事实，改这里之前先记住：
+- `seq` 是 SQLite 的 rowid，全库单调递增，且**插入后不变**：游标水位、已读未读、
+  前端进度条全拿它比大小，所以排序永远按 seq，不按 ts（ts 精确到秒，同秒并列是常态）。
+- 「已读水位」存的是消息 **id**，读的时候才翻译成 seq（见 cursor_seqs）。
+  锚点找不回来时 since() 退回最近一页、history() 直接给空页——这两种不对称都是有意的。
 """
 
 from __future__ import annotations
 
-import json
-import sqlite3
-import threading
 import uuid
-from contextlib import contextmanager
-from dataclasses import dataclass
 from datetime import datetime, timezone
 
-from . import config
+from sqlalchemy import Integer, Text, case, cast, delete, func, select, update
+from sqlalchemy.dialects.sqlite import insert as sqlite_insert
+from sqlalchemy.orm import Session
 
-_SCHEMA = """
-CREATE TABLE IF NOT EXISTS messages (
-  id         TEXT PRIMARY KEY,          -- uuid
-  room       TEXT NOT NULL,
-  sender     TEXT NOT NULL,             -- 角色名 | '老板' | '系统'
-  kind       TEXT NOT NULL DEFAULT 'msg', -- msg | sys | error
-  body       TEXT NOT NULL,
-  meta       TEXT NOT NULL DEFAULT '{}', -- json: {turn_id, cost_usd, mentions:[..], chain}
-  ts         TEXT NOT NULL              -- ISO8601 UTC
-);
-
-CREATE TABLE IF NOT EXISTS cursors (
-  room    TEXT NOT NULL,
-  who     TEXT NOT NULL,
-  last_id TEXT NOT NULL,               -- 该员工已读到的最后一条消息 id
-  PRIMARY KEY (room, who)
-);
-
-CREATE TABLE IF NOT EXISTS turns (
-  id         TEXT PRIMARY KEY,
-  room       TEXT NOT NULL,
-  who        TEXT NOT NULL,
-  state      TEXT NOT NULL,            -- running | done | failed | timeout
-  trigger    TEXT NOT NULL DEFAULT '',
-  session_id TEXT NOT NULL DEFAULT '',
-  cost_usd   REAL NOT NULL DEFAULT 0,
-  error      TEXT NOT NULL DEFAULT '',
-  started_at TEXT NOT NULL,
-  ended_at   TEXT NOT NULL DEFAULT ''
-);
-
-CREATE TABLE IF NOT EXISTS meta (
-  key   TEXT PRIMARY KEY,
-  value TEXT NOT NULL
-);
-
-CREATE TABLE IF NOT EXISTS queue_state (
-  room     TEXT NOT NULL,
-  who      TEXT NOT NULL,
-  state    TEXT NOT NULL,             -- idle | queued | running | retrying
-  detail   TEXT NOT NULL DEFAULT '',  -- 触发原因 / 错误 / 冷却剩余
-  updated  TEXT NOT NULL,
-  PRIMARY KEY (room, who)
-);
-
--- 状态接口每次都要扫 turns（找 running + 汇总），没索引就是全表扫。
-CREATE INDEX IF NOT EXISTS ix_turns_state   ON turns(state);
-CREATE INDEX IF NOT EXISTS ix_turns_started ON turns(started_at);
-
--- since()/read_states() 按 room + rowid 区间取消息，room 没索引会退化成全表扫。
-CREATE INDEX IF NOT EXISTS ix_messages_room ON messages(room);
-"""
-
-SCHEMA_VERSION = "2"   # 新增表/索引由 _SCHEMA 的 IF NOT EXISTS 幂等建出，不必重建库
+from . import config, db
+from .db import now_iso          # 时间戳口径住在连接层，这里转口给 worker/api/probe
+from .models import CursorRow, MetaRow, MessageRow, QueueStateRow, TurnRow
+from .schemas import Message, MemberState, ReadState, Totals, Turn
 
 # 调度器判活阈值：写入方（beat）与读取方（supervisor_live）都在本模块，阈值不外流。
-# 主循环每 ~1s 跳一次，20s 没跳就是没在跑。
+# 主循环每 ~5s 跳一次，20s 没跳就是没在跑。
 SUPERVISOR_LIVE_S = 20.0
-
-# 可重入：跨模块的写事务（tx）里可能再调一次读辅助，非重入锁会当场自锁死。
-_LOCK = threading.RLock()
-_conn: sqlite3.Connection | None = None
+# 已读未读的统计窗口：再往前的消息没人关心，别让它拖慢每次轮询。
+READ_WINDOW = 2000
 
 
-def db() -> sqlite3.Connection:
-    global _conn
-    if _conn is None:
-        config.ensure_dirs()
-        c = sqlite3.connect(config.DB_PATH, check_same_thread=False)
-        c.row_factory = sqlite3.Row
-        c.execute("PRAGMA journal_mode=WAL")
-        c.execute("PRAGMA synchronous=NORMAL")
-        c.executescript(_SCHEMA)
-        row = c.execute("SELECT value FROM meta WHERE key='schema_version'").fetchone()
-        if row is None:
-            c.execute("INSERT INTO meta(key,value) VALUES('schema_version',?)", (SCHEMA_VERSION,))
-        elif row["value"] != SCHEMA_VERSION:
-            # 旧结构与代码不匹配：v1 阶段直接重建（消息记录是开发数据，不值得迁移）
-            c.executescript("DROP TABLE IF EXISTS messages; DROP TABLE IF EXISTS cursors;"
-                            " DROP TABLE IF EXISTS turns;")
-            c.executescript(_SCHEMA)
-            c.execute("UPDATE meta SET value=? WHERE key='schema_version'", (SCHEMA_VERSION,))
-        c.commit()
-        _conn = c
-    return _conn
-
-
-def now_iso() -> str:
-    return datetime.now(timezone.utc).isoformat(timespec="seconds")
-
-
-@contextmanager
-def tx():
-    """跨模块的写事务：串行拿连接、正常退出提交、异常回滚。
-
-    连接是 check_same_thread=False 共享的那一条，所以任何写库都必须持锁；
-    一个事务里有多条语句（建表 + 导入种子）时用这个，单条语句用 write() 更省事。
-    """
-    with _LOCK:
-        c = db()
-        try:
-            yield c
-            c.commit()
-        except Exception:
-            c.rollback()
-            raise
-
-
-def read(sql: str, params: tuple = ()) -> sqlite3.Row | None:
-    """单行查询（只读，不必开事务）。"""
-    with _LOCK:
-        return db().execute(sql, params).fetchone()
-
-
-def query(sql: str, params: tuple = ()) -> list[sqlite3.Row]:
-    """多行查询（只读）。"""
-    with _LOCK:
-        return db().execute(sql, params).fetchall()
-
-
-def write(sql: str, params: tuple = ()) -> sqlite3.Cursor:
-    """单条写入 + 提交。多条语句要保证原子，用 tx()。"""
-    with _LOCK:
-        c = db()
-        cur = c.execute(sql, params)
-        c.commit()
-        return cur
+# ---------------------------------------------------------------- meta KV
 
 
 def meta_get(key: str, default: str = "") -> str:
-    row = read("SELECT value FROM meta WHERE key=?", (key,))
-    return row["value"] if row else default
+    with db.ro() as s:
+        row = s.get(MetaRow, key)
+        return row.value if row is not None else default
 
 
 def meta_set(key: str, value: str) -> None:
-    write("INSERT INTO meta(key,value) VALUES(?,?) "
-          "ON CONFLICT(key) DO UPDATE SET value=excluded.value", (key, value))
+    stmt = sqlite_insert(MetaRow).values(key=key, value=value)
+    with db.tx() as s:
+        s.execute(stmt.on_conflict_do_update(index_elements=["key"],
+                                            set_={"value": stmt.excluded.value}))
 
 
-def bump(c, key: str) -> None:
-    """在调用方已有的事务里把整数计数 +1（不提交，跟事务一起落）。"""
-    c.execute("INSERT INTO meta(key,value) VALUES(?, '1') "
-              "ON CONFLICT(key) DO UPDATE SET value=CAST(CAST(value AS INTEGER)+1 AS TEXT)",
-              (key,))
+def bump(s: Session, key: str) -> None:
+    """在调用方已有的事务里把整数计数 +1（不提交，跟事务一起落）。
+
+    一条语句搞定，不在 Python 里读改写；双 CAST 是有讲究的：值读不出整数时先归零
+    再加一，与历史 SQL 行为逐字一致（roles_version 早期可能是手写的怪值）。
+    """
+    stmt = sqlite_insert(MetaRow).values(key=key, value="1").on_conflict_do_update(
+        index_elements=["key"],
+        set_={"value": cast(cast(MetaRow.value, Integer) + 1, Text)})
+    s.execute(stmt)
 
 
 def meta_bump(key: str) -> int:
     """独立事务版 +1，返回新值——角色表的缓存版本号就靠它。"""
-    with tx() as c:
-        bump(c, key)
+    with db.tx() as s:
+        bump(s, key)
     return int(meta_get(key, "1"))
 
 
-def reconnect() -> None:
-    """关掉的连接并丢弃，下次 db() 按当前 config.DB_PATH 重开——自检换临时库时用。"""
-    global _conn
-    with _LOCK:
-        if _conn is not None:
-            _conn.close()
-        _conn = None
-
-
-@dataclass
-class Message:
-    id: str
-    room: str
-    sender: str
-    kind: str
-    body: str
-    meta: dict
-    ts: str
-    seq: int = 0        # 表的 rowid，和员工已读水位比较用
-
-    def as_dict(self) -> dict:
-        return {"id": self.id, "room": self.room, "sender": self.sender,
-                "kind": self.kind, "body": self.body, "meta": self.meta, "ts": self.ts,
-                "seq": self.seq}
+# ---------------------------------------------------------------- 消息
 
 
 def post(room: str, sender: str, body: str, kind: str = "msg", meta: dict | None = None) -> Message:
-    m = Message(uuid.uuid4().hex, room, sender, kind, body, meta or {}, now_iso())
-    with _LOCK:
-        c = db()
-        cur = c.execute("INSERT INTO messages(id,room,sender,kind,body,meta,ts) VALUES (?,?,?,?,?,?,?)",
-                        (m.id, m.room, m.sender, m.kind, m.body,
-                         json.dumps(m.meta, ensure_ascii=False), m.ts))
-        c.commit()
-        m.seq = cur.lastrowid or 0
-    return m
-
-
-def since(room: str, last_id: str | None, limit: int = 200) -> list[Message]:
-    """返回 last_id 之后的消息（不含本身）；last_id 为空/失效则给最近 limit 条。"""
-    with _LOCK:
-        c = db()
-        if last_id:
-            anchor = c.execute("SELECT rowid FROM messages WHERE id=?", (last_id,)).fetchone()
-            if anchor:
-                rows = c.execute(
-                    "SELECT rowid AS seq, * FROM messages WHERE room=? AND rowid>? ORDER BY rowid LIMIT ?",
-                    (room, anchor["rowid"], limit)).fetchall()
-                return [_row_msg(r) for r in rows]
-            # 锚点失效（消息可能被清过）→ 回退到最近 limit 条
-        rows = c.execute("SELECT rowid AS seq, * FROM messages WHERE room=? "
-                         "ORDER BY rowid DESC LIMIT ?", (room, limit)).fetchall()
-    return [_row_msg(r) for r in reversed(rows)]
-
-
-def history(room: str, before_id: str | None = None, limit: int = 50) -> list[Message]:
-    """向前翻页用（web）。"""
-    with _LOCK:
-        c = db()
-        if before_id:
-            anchor = c.execute("SELECT rowid FROM messages WHERE id=?", (before_id,)).fetchone()
-            rows = c.execute("SELECT rowid AS seq, * FROM messages WHERE room=? AND rowid<? "
-                             "ORDER BY rowid DESC LIMIT ?",
-                             (room, anchor["rowid"] if anchor else -1, limit)).fetchall()
-        else:
-            rows = c.execute("SELECT rowid AS seq, * FROM messages WHERE room=? "
-                             "ORDER BY rowid DESC LIMIT ?", (room, limit)).fetchall()
-    return [_row_msg(r) for r in reversed(rows)]
-
-
-def _row_msg(r: sqlite3.Row) -> Message:
-    try:
-        meta = json.loads(r["meta"])
-    except (json.JSONDecodeError, TypeError):
-        meta = {}
-    return Message(r["id"], r["room"], r["sender"], r["kind"], r["body"], meta, r["ts"],
-                   int(r["seq"]))      # 调用方一律 SELECT rowid AS seq
-
-
-def last_id(room: str) -> str | None:
-    with _LOCK:
-        row = db().execute("SELECT id FROM messages WHERE room=? ORDER BY rowid DESC LIMIT 1",
-                           (room,)).fetchone()
-    return row["id"] if row else None
-
-
-def latest_seq(room: str) -> int:
-    """群里最后一条消息的序号，作为「全员读到了吗」的分母。"""
-    with _LOCK:
-        row = db().execute("SELECT COALESCE(MAX(rowid),0) AS s FROM messages WHERE room=?",
-                           (room,)).fetchone()
-    return int(row["s"])
-
-
-def get_cursor(room: str, who: str) -> str | None:
-    with _LOCK:
-        row = db().execute("SELECT last_id FROM cursors WHERE room=? AND who=?", (room, who)).fetchone()
-    return row["last_id"] if row else None
-
-
-def cursor_seqs(room: str) -> dict[str, int]:
-    """每个员工读到了第几号消息；没游标（从没被唤醒过）记 0。
-
-    游标 → rowid 的映射只有这一处，read_states 也复用它。
-    """
-    with _LOCK:
-        rows = db().execute("""
-            SELECT c.who AS who,
-                   COALESCE((SELECT m.rowid FROM messages m WHERE m.id = c.last_id), 0) AS seq
-            FROM cursors c WHERE c.room = ?"""
-                            , (room,)).fetchall()
-    return {r["who"]: int(r["seq"]) for r in rows}
-
-
-def read_states(room: str, names: list[str]) -> dict[str, dict]:
-    """已读/未读一览：每人读到第几号、还欠几条别人的发言、上次说话时间。
-
-    只统计 kind='msg'（sys/error 播报不算待办），最近 2000 条内计算——群聊状态接口用。
-    一次遍历算出全部计数（原先每人两趟列表推导 + 一趟 reversed）。
-    """
-    seqs = cursor_seqs(room)
-    with _LOCK:
-        rows = db().execute(
-            "SELECT rowid AS seq, sender FROM messages WHERE room=? AND kind='msg' "
-            "ORDER BY rowid DESC LIMIT 2000", (room,)).fetchall()
-        spoke = {r["sender"]: r["ts"] for r in db().execute(
-            "SELECT sender, MAX(ts) AS ts FROM messages WHERE room=? AND kind='msg' "
-            "GROUP BY sender", (room,))}
-    tail = [(int(r["seq"]), r["sender"]) for r in rows][::-1]   # 正序，只留最近 2000 条
-
-    out: dict[str, dict] = {}
-    for name in names:
-        read = seqs.get(name, 0)
-        unread = 0
-        for seq, sender in tail:
-            if seq > read and sender != name:
-                unread += 1
-        out[name] = {
-            "read_seq": read,
-            "has_cursor": name in seqs,
-            "unread": unread,
-            "last_spoke": spoke.get(name, ""),
-        }
-    return out
-
-
-def beat() -> None:
-    """调度器心跳：前端据此区分「员工在摸鱼」和「调度器根本没跑」。"""
-    meta_set("supervisor_beat", now_iso())
-
-
-def supervisor_age() -> float | None:
-    """距调度器上一次心跳的秒数；从没跳过返回 None。"""
-    raw = meta_get("supervisor_beat")
-    if not raw:
-        return None
-    try:
-        t = datetime.fromisoformat(raw)
-    except (ValueError, TypeError):
-        return None
-    return max(0.0, (datetime.now(timezone.utc) - t).total_seconds())
-
-
-def supervisor_live() -> bool:
-    """调度器是否在跑：判活口径由心跳的写入方给出，消费方（状态接口）直接用。"""
-    age = supervisor_age()
-    return age is not None and age <= SUPERVISOR_LIVE_S
+    m = Message(id=uuid.uuid4().hex, room=room, sender=sender, kind=kind,   # type: ignore[arg-type]
+                body=body, meta=meta or {}, ts=now_iso())
+    with db.tx() as s:
+        row = MessageRow.new(m)
+        s.add(row)
+        s.flush()                                   # seq 由数据库发号，要当场还给调用方
+        return row.to_message()
 
 
 def post_human(text: str, sender: str | None = None, room: str | None = None,
@@ -354,78 +93,224 @@ def post_human(text: str, sender: str | None = None, room: str | None = None,
                 {"human": True, "mentions": mentions or []})
 
 
-def set_member_state(room: str, who: str, state: str, detail: str = "") -> None:
-    """调度器写成员实时状态（queued/running/retrying/idle），跨进程可读。"""
-    with _LOCK:
-        db().execute(
-            "INSERT INTO queue_state(room,who,state,detail,updated) VALUES (?,?,?,?,?) "
-            "ON CONFLICT(room,who) DO UPDATE SET state=excluded.state, "
-            "detail=excluded.detail, updated=excluded.updated",
-            (room, who, state, detail[:300], now_iso()))
-        db().commit()
+def since(room: str, last_id: str | None, limit: int = 200) -> list[Message]:
+    """返回 last_id 之后的消息（不含本身）；last_id 为空/失效则给最近 limit 条。"""
+    with db.ro() as s:
+        anchor = (s.scalar(select(MessageRow.seq).where(MessageRow.id == last_id))
+                  if last_id else None)
+        if anchor is not None:
+            rows = s.scalars(select(MessageRow)
+                             .where(MessageRow.room == room, MessageRow.seq > anchor)
+                             .order_by(MessageRow.seq).limit(limit)).all()
+        else:
+            rows = s.scalars(select(MessageRow)
+                             .where(MessageRow.room == room)
+                             .order_by(MessageRow.seq.desc()).limit(limit)).all()
+            rows = list(reversed(rows))             # 库里倒着取，出去按时间正序
+        return [r.to_message() for r in rows]
 
 
-def member_states(room: str) -> dict[str, dict]:
-    with _LOCK:
-        rows = db().execute("SELECT who, state, detail, updated FROM queue_state WHERE room=?",
-                            (room,)).fetchall()
-    return {r["who"]: {"state": r["state"], "detail": r["detail"], "updated": r["updated"]}
-            for r in rows}
+def history(room: str, before_id: str | None = None, limit: int = 50) -> list[Message]:
+    """向前翻页用（web）。锚点解析不出来时给**空页**，不像 since() 那样退到最近一页。"""
+    with db.ro() as s:
+        anchor = (s.scalar(select(MessageRow.seq).where(MessageRow.id == before_id))
+                  if before_id else None)
+        if anchor is None and before_id:
+            anchor = -1                             # 失效锚点 = 空页，历史行为，别顺手"修"
+        stmt = select(MessageRow).where(MessageRow.room == room)
+        if anchor is not None:
+            stmt = stmt.where(MessageRow.seq < anchor)
+        rows = s.scalars(stmt.order_by(MessageRow.seq.desc()).limit(limit)).all()
+        return [r.to_message() for r in reversed(rows)]
+
+
+def last_id(room: str) -> str | None:
+    with db.ro() as s:
+        return s.scalar(select(MessageRow.id)
+                        .where(MessageRow.room == room)
+                        .order_by(MessageRow.seq.desc()).limit(1))
+
+
+def latest_seq(room: str) -> int:
+    """群里最后一条消息的序号，作为「全员读到了吗」的分母。"""
+    with db.ro() as s:
+        return int(s.scalar(select(func.coalesce(func.max(MessageRow.seq), 0))
+                            .where(MessageRow.room == room)) or 0)
+
+
+# ---------------------------------------------------------------- 已读水位
+
+
+def get_cursor(room: str, who: str) -> str | None:
+    """这条水位存不存在本身有意义（API 用它标「上岗过没有」），所以缺行返回 None。"""
+    with db.ro() as s:
+        row = s.get(CursorRow, (room, who))
+        return row.last_id if row is not None else None
 
 
 def set_cursor(room: str, who: str, last: str) -> None:
-    with _LOCK:
-        c = db()
-        c.execute("INSERT INTO cursors(room,who,last_id) VALUES(?,?,?) "
-                  "ON CONFLICT(room,who) DO UPDATE SET last_id=excluded.last_id", (room, who, last))
-        c.commit()
+    stmt = sqlite_insert(CursorRow).values(room=room, who=who, last_id=last)
+    with db.tx() as s:
+        s.execute(stmt.on_conflict_do_update(index_elements=["room", "who"],
+                                             set_={"last_id": stmt.excluded.last_id}))
+
+
+def cursor_seqs(room: str) -> dict[str, int]:
+    """每个员工读到了第几号消息；没游标（从没被唤醒过）根本不出现在结果里。
+
+    游标（消息 id）→ seq 的映射只有这一处。有游标但 id 已被清掉 → 记 0，
+    与「没游标」是两件事，调用方靠 key 在不在来区分。
+    """
+    seq_sq = (select(MessageRow.seq).where(MessageRow.id == CursorRow.last_id)
+              .correlate(CursorRow).scalar_subquery())
+    with db.ro() as s:
+        return {who: int(seq or 0) for who, seq in
+                s.execute(select(CursorRow.who, func.coalesce(seq_sq, 0))
+                          .where(CursorRow.room == room)).all()}
+
+
+def read_states(room: str, names: list[str]) -> dict[str, ReadState]:
+    """已读/未读一览：每人读到第几号、还欠几条别人的发言、上次说话时间。
+
+    只统计 kind='msg'（sys/error 播报不算待办），且只在最近 READ_WINDOW 条内计算——
+    所以 unread 是下界。一次遍历算出全部计数，不再每人扫一遍列表。
+    """
+    seqs = cursor_seqs(room)
+    with db.ro() as s:
+        tail = [(int(r[0]), r[1]) for r in
+                s.execute(select(MessageRow.seq, MessageRow.sender)
+                          .where(MessageRow.room == room, MessageRow.kind == "msg")
+                          .order_by(MessageRow.seq.desc()).limit(READ_WINDOW)).all()][::-1]
+        spoke = {r[0]: r[1] for r in
+                 s.execute(select(MessageRow.sender, func.max(MessageRow.ts))
+                           .where(MessageRow.room == room, MessageRow.kind == "msg")
+                           .group_by(MessageRow.sender)).all()}
+
+    out: dict[str, ReadState] = {}
+    for name in names:
+        read = seqs.get(name, 0)
+        out[name] = ReadState(
+            read_seq=read,
+            has_cursor=name in seqs,
+            unread=sum(1 for seq, sender in tail if seq > read and sender != name),
+            last_spoke=spoke.get(name, ""),
+        )
+    return out
+
+
+# ---------------------------------------------------------------- 成员实时状态
+
+
+def set_member_state(room: str, who: str, state: str, detail: str = "") -> None:
+    """调度器写成员实时状态（queued/running/retrying/idle），跨进程可读。"""
+    stmt = sqlite_insert(QueueStateRow).values(room=room, who=who, state=state,
+                                               detail=detail[:300], updated=now_iso())
+    with db.tx() as s:
+        s.execute(stmt.on_conflict_do_update(
+            index_elements=["room", "who"],
+            set_={"state": stmt.excluded.state, "detail": stmt.excluded.detail,
+                  "updated": stmt.excluded.updated}))
+
+
+def member_states(room: str) -> dict[str, MemberState]:
+    with db.ro() as s:
+        return {r.who: r.to_state() for r in
+                s.scalars(select(QueueStateRow).where(QueueStateRow.room == room)).all()}
+
+
+def beat() -> None:
+    """调度器心跳：前端据此区分「员工在摸鱼」和「调度器根本没跑」。"""
+    meta_set("supervisor_beat", now_iso())
+
+
+def supervisor_age() -> float | None:
+    """距调度器上一次心跳的秒数；从没跳过（或值读不懂）返回 None。"""
+    raw = meta_get("supervisor_beat")
+    if not raw:
+        return None
+    try:
+        t = datetime.fromisoformat(raw)
+    except (ValueError, TypeError):
+        return None
+    return max(0.0, (datetime.now(timezone.utc) - t).total_seconds())
+
+
+def supervisor_status() -> tuple[bool, float | None]:
+    """(在不在跑, 距上次心跳几秒)。
+
+    状态接口一次要这两个值：分开调会把同一个 meta 键读两遍。判活口径只有这一处——
+    阈值不外流，调用方不许拿 age 自己比。
+    """
+    age = supervisor_age()
+    return (age is not None and age <= SUPERVISOR_LIVE_S), age
+
+
+def supervisor_live() -> bool:
+    """只要「在不在跑」时的便捷出口。"""
+    return supervisor_status()[0]
+
+
+# ---------------------------------------------------------------- 轮次台账
 
 
 def turn_start(room: str, who: str, trigger: str) -> str:
+    """开一轮。其余列（session_id/cost_usd/error/ended_at）留给库默认值——
+    空串/0 就是「还在跑」的表示法，别改成 NULL，前端按字符串渲染。"""
     tid = uuid.uuid4().hex
-    with _LOCK:
-        db().execute("INSERT INTO turns(id,room,who,state,trigger,started_at) VALUES (?,?,?,?,?,?)",
-                     (tid, room, who, "running", trigger, now_iso()))
-        db().commit()
+    with db.tx() as s:
+        s.add(TurnRow(id=tid, room=room, who=who, state="running",
+                      trigger=trigger, started_at=now_iso()))
     return tid
 
 
-def turn_end(turn_id: str, state: str, *, session_id: str = "", cost: float = 0.0, error: str = "") -> None:
-    with _LOCK:
-        db().execute("UPDATE turns SET state=?, session_id=?, cost_usd=?, error=?, ended_at=? WHERE id=?",
-                     (state, session_id, cost, error[:2000], now_iso(), turn_id))
-        db().commit()
+def turn_end(turn_id: str, state: str, *, session_id: str = "", cost: float = 0.0,
+             error: str = "") -> None:
+    """整行覆盖式收尾：这是有意的——worker 先 turn_note 再 turn_end 时，
+    默认 error="" 会把重试备注冲掉，只留最终结论。"""
+    with db.tx() as s:
+        s.execute(update(TurnRow).where(TurnRow.id == turn_id)
+                  .values(state=state, session_id=session_id, cost_usd=cost,
+                          error=error[:2000], ended_at=now_iso()))
 
 
 def turn_note(turn_id: str, note: str) -> None:
-    """轮次还在跑时追加一条备注（比如第几次重试），供 /api/turns 观察。"""
-    with _LOCK:
-        db().execute("UPDATE turns SET error = error || CASE WHEN error='' THEN '' ELSE ' | ' END || ? "
-                     "WHERE id=?", (note[:300], turn_id))
-        db().commit()
+    """轮次还在跑时追加一条备注（比如第几次重试），供 /api/status 的 running 观察。
+
+    拼接留在 SQL 侧做（一条语句搞定），不在 Python 里读改写——那样两条并发备注会互相吞。
+    """
+    sep = case((TurnRow.error == "", ""), else_=" | ")
+    with db.tx() as s:
+        s.execute(update(TurnRow).where(TurnRow.id == turn_id)
+                  .values(error=TurnRow.error + sep + note[:300]))
 
 
-def running_turns() -> list[dict]:
-    with _LOCK:
-        rows = db().execute("SELECT * FROM turns WHERE state='running' ORDER BY started_at").fetchall()
-    return [dict(r) for r in rows]
+def running_turns() -> list[Turn]:
+    with db.ro() as s:
+        return [r.to_turn() for r in s.scalars(
+            select(TurnRow).where(TurnRow.state == "running")
+            .order_by(TurnRow.started_at, TurnRow.id)).all()]
 
 
 def reap_stale_turns() -> int:
-    """把上一代调度器被杀时留下的 running 轮次收尾，否则界面永远显示「思考中」。"""
-    with _LOCK:
-        c = db()
-        rows = c.execute("SELECT id FROM turns WHERE state='running'").fetchall()
-        for r in rows:
-            c.execute("UPDATE turns SET state='failed', error=?, ended_at=? WHERE id=?",
-                      ("调度器重启，该轮次已成为孤儿", now_iso(), r["id"]))
-        c.commit()
-    return len(rows)
+    """把上一代调度器被杀时留下的 running 轮次收尾，否则界面永远显示「思考中」。
+
+    同一批回收共用一个 ended_at（旧版每行各取一次时间，同秒精度下没区别）。
+    """
+    with db.tx() as s:
+        res = s.execute(update(TurnRow).where(TurnRow.state == "running")
+                        .values(state="failed", error="调度器重启，该轮次已成为孤儿",
+                                ended_at=now_iso()))
+    return int(res.rowcount or 0)
 
 
-def totals() -> dict:
-    with _LOCK:
-        c = db()
-        row = c.execute("SELECT COUNT(*) AS n, COALESCE(SUM(cost_usd),0) AS cost FROM turns").fetchone()
-        msgs = c.execute("SELECT COUNT(*) AS n FROM messages").fetchone()["n"]
-    return {"turns": row["n"], "cost_usd": round(row["cost"], 4), "messages": msgs}
+def totals() -> Totals:
+    with db.ro() as s:
+        turns, cost = s.execute(select(func.count(), func.coalesce(func.sum(TurnRow.cost_usd), 0))
+                                ).one()
+        msgs = s.scalar(select(func.count()).select_from(MessageRow)) or 0
+    return Totals(turns=int(turns), cost_usd=round(float(cost), 4), messages=int(msgs))
+
+
+def reconnect() -> None:
+    """转口 db.reconnect()：自检换临时库时用（记得连 roles.reset_process_state 一起调）。"""
+    db.reconnect()

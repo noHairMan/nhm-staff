@@ -1,11 +1,16 @@
 """角色包：定义存在 SQLite 的 roles 表里，不再以 roles/*.yaml 为存储。
 
 一个角色 = 系统提示词 + 模型/权限/工具/MCP/插件 + 它自己的上游网关（base_url + 密钥）。
-本模块是这个领域的唯一事实源：字段定义、名字文法、合法取值、子进程环境注入、
-对外脱敏视图都在这里，api / cli / worker / 前端一律复用，别再各自抄一份。
+本模块是这个领域的唯一事实源：名字文法、合法取值、子进程环境注入、对外脱敏视图、
+读写仓储都在这里，api / cli / worker / 前端一律复用，别再各自抄一份。
 
-**Role 的字段就是表的列**：加一个字段只改 dataclass，_ensure_table 会在老库上
-自动 ALTER 补列，不用重建库、也不用同步维护第二份 DDL。
+分层（这次改造的分工）：
+    schemas.Role       字段与默认值（pydantic）
+    models.RoleRow     列与类型（SQLAlchemy），行 → Role 的转换
+    db.migrate()       建表 + 给老库 ALTER 补列——所以「加一个字段」= 改两处：
+                       Role 加字段、RoleRow 加列；漏了第二处有自检咬你
+                       （t_role_fields_and_columns_stay_in_sync）。
+    本模块             读写仓储 + 领域规则，一条裸 SQL 都没有
 
 roles/*.yaml 降级成两件事：首次建库的种子（只导一次，之后你在库里删掉它也不会
 被"复活"），以及 export 的落盘格式。密钥会随种子导入库里，但 export 永远不把它
@@ -14,25 +19,31 @@ roles/*.yaml 降级成两件事：首次建库的种子（只导一次，之后�
 
 from __future__ import annotations
 
-import json
 import os
 import re
 from collections.abc import Sequence
-from dataclasses import dataclass, field, fields
 from pathlib import Path
 
-from . import bus, config
+from sqlalchemy import delete as sa_delete      # 本模块有个同名仓储函数 delete()，别撞
+from sqlalchemy import select
+from sqlalchemy.dialects.sqlite import insert as sqlite_insert
+from sqlalchemy.orm import Session
 
+from . import bus, config, db, models
+from .models import MetaRow, RoleRow
+from .schemas import PERMISSION_MODES, SECRET_FIELDS, WAKE_ONS, Role, RolePublic
+
+# 字段名清单：merge_update / to_dict 都靠它过滤，别让未知键悄悄进库。
+_FIELDS = tuple(Role.model_fields)
 # 角色名文法：本模块是唯一事实源，api/cli/worker 一律复用，不要再抄一份正则。
 _NAME_OK = re.compile(r"^[\w一-鿿][\w一-鿿\-]{0,31}$")
-
-# 合法取值集合：api 校验、cli 选项、前端下拉都指这里。
-PERMISSION_MODES = ("manual", "acceptEdits", "auto", "bypassPermissions")
-WAKE_ONS = ("@me", "*", "off")
 
 
 def name_ok(name: str) -> bool:
     return bool(_NAME_OK.match(name or ""))
+
+
+# ---------------------------------------------------------------- 名字与取值
 
 
 def _scalar(v: str) -> str:
@@ -43,7 +54,11 @@ def _scalar(v: str) -> str:
 
 
 def parse_simple_yaml(text: str) -> dict:
-    """支持：`key: value`、`key:` + `- item` 列表、`key: |` 多行块（按首行缩进剥离）。"""
+    """支持：`key: value`、`key:` + `- item` 列表、`key: |` 多行块（按首行缩进剥离）。
+
+    值一律留成字符串——所以 `memory: on` 不会被解析成布尔 True，角色域的 memory
+    语义（字符串 "on" 才算开）就是这么来的，换成真 YAML 库要另外处理这一点。
+    """
     data: dict = {}
     key = ""
     mode = ""            # "" | "list" | "block"
@@ -98,35 +113,7 @@ def parse_simple_yaml(text: str) -> dict:
     return data
 
 
-@dataclass
-class Role:
-    name: str
-    prompt: str = ""
-    goal: str = ""
-    backstory: str = ""
-    model: str = field(default_factory=lambda: config.DEFAULT_MODEL)
-    effort: str = field(default_factory=lambda: config.DEFAULT_EFFORT)
-    permission_mode: str = "acceptEdits"
-    allowed_tools: list[str] = field(default_factory=list)
-    mcp_config: str = ""                 # 相对仓库根
-    plugin_dirs: list[str] = field(default_factory=list)
-    auto_start: bool = True
-    wake_on: str = "@me"                 # "@me" | "*"（任何新消息都醒，适合 leader）| "off"
-    max_turns: int = 0                   # >0 传给 --max-turns，限制单轮工具调用轮数
-    memory: str = ""                     # 长期记忆："on" 启用，空字符串禁用
-    # 上游三件套：这是「应用主动给 CLI 指定的上游」。留空 = 不覆盖，子进程按它自己
-    # 的环境（可能来自 .env 的 ANTHROPIC_*）或本机登录态走 —— 应用不去读也不解释 ANTHROPIC_*。
-    base_url: str = ""                   # → ANTHROPIC_BASE_URL
-    auth_token: str = ""                 # Bearer 密钥 → ANTHROPIC_AUTH_TOKEN
-    api_key: str = ""                    # x-api-key 密钥 → ANTHROPIC_API_KEY
-
-    @property
-    def is_leader(self) -> bool:
-        return self.wake_on == "*"
-
-
-# 密钥字段：读接口必须脱敏，写 yaml 必须排除。
-_SECRET_FIELDS = ("auth_token", "api_key")
+# ---------------------------------------------------------------- 密钥脱敏
 
 # 出体的文本一律过这条：把 `https://user:pass@host` / `https://key@host` 的 userinfo 抹掉。
 # 不要求中间有冒号——很多网关就是把 key 直接当 username 写。
@@ -209,6 +196,8 @@ def runtime_env(role: Role, base: dict[str, str] | None = None) -> dict[str, str
     return env
 
 
+# ---------------------------------------------------------------- 提及文法
+
 _MENTION_RE = re.compile(r"@([\w一-鿿][\w一-鿿\-]*)")
 
 
@@ -227,13 +216,10 @@ def mentions_of_reply(reply: str, roster: list[str], sender: str) -> list[str]:
     return sorted(m for m in extract_mentions(reply, roster) if m != sender)
 
 
-# ---- 读模型辅助：调用方别再各自拼字段/判条件 --------------------------------
+# ---------------------------------------------------------------- 群聊协议文本
 
-_FIELDS = tuple(f.name for f in fields(Role))
-
-# 群聊协议，追加在每个角色的系统提示词后面（角色域的事，不住 config）。
-PROTOCOL = """\
-# 群聊协作协议
+# 追加在每个角色的系统提示词后面（角色域的事，不住 config）。
+PROTOCOL = """# 群聊协作协议
 你在一个多员工群聊里，房间名 {room}。成员：{roster}。
 - 人（sender={sender}）随时插话，他的纠偏优先级最高，立刻调整。
 - 每轮你只会收到「自你上次发言之后」的新消息，请自己补上上下文。
@@ -244,35 +230,39 @@ PROTOCOL = """\
 """
 
 
+# ---------------------------------------------------------------- 视图与部分更新
+
+
 def to_dict(role: Role) -> dict:
     """角色的完整视图（含密钥）：只有本进程内部用，出接口一律走 public_dict。"""
-    return {f: getattr(role, f) for f in _FIELDS}
+    return role.model_dump()
 
 
 def public_dict(role: Role) -> dict:
     """给接口/前端的视图：密钥永不外泄，只回「配没配 + 尾 4 位」。
 
-    字段集仍由 dataclass 推导，加字段只改 Role 一处；密钥换成 {字段}_set / {字段}_hint。
+    形状由 RolePublic 定义（读方向的唯一事实源），这里只还原成 dict 供老调用方用。
     """
-    d = to_dict(role)
-    for k in _SECRET_FIELDS:
-        v = str(d.pop(k, "") or "")
-        d[f"{k}_set"] = bool(v)
-        d[f"{k}_hint"] = v[-4:] if v else ""
-    return d
+    return RolePublic.from_role(role).model_dump(exclude={"cursor_seen"})
+
+
+def public_view(role: Role, *, cursor_seen: bool | None = None) -> RolePublic:
+    """出接口的模型本体（api 直接 return 它）。"""
+    return RolePublic.from_role(role, cursor_seen=cursor_seen)
 
 
 def merge_update(role: Role, patch: dict) -> Role:
     """部分更新：patch 里非 None 的已知字段覆盖到 role（api 的 PUT 与 cli 的 add 共用）。
 
     密钥的三态靠 None 区分：不传 = 保持原值，传 "" = 清空，传非空 = 覆盖。
+    未知键与 name 一律丢弃——主键不可变，未知键进不了列。
     """
     for k, v in patch.items():
         if v is None or k not in _FIELDS or k == "name":
             continue
         if k == "base_url":
             v = clean_base_url(str(v))
-        elif k in _SECRET_FIELDS or k == "model":
+        elif k in SECRET_FIELDS or k == "model":
             v = str(v).strip()
         setattr(role, k, v)
     return role
@@ -295,20 +285,28 @@ def has_credentials(role: Role) -> bool:
     return bool(role and (role.base_url or role.auth_token or role.api_key))
 
 
-# ---- 构造与序列化：yaml 只剩种子/导出两种用途 ------------------------------
+# ---------------------------------------------------------------- 构造与 yaml 文本视图
+
 
 def _block(key: str, text: str) -> list[str]:
     """多行字段一律用块标量：裸写成 `key: 第一行` 会把换行丢掉，后续行还会被当成新键。"""
     return [f"{key}: |"] + ["  " + ln for ln in (text or "").splitlines()]
 
 
+def _as_list(v) -> list[str] | str:
+    """列表字段的宽容入口：yaml 给的是列表，手写的可能是 `Read, Grep` 这种裸串。
+
+    原样交给 Role 的字段校验器去切分——这里最怕的是把列表 str() 成 "['Read']" 再拆逗号。
+    """
+    if v is None or isinstance(v, (list, tuple, str)):
+        return list(v) if isinstance(v, (list, tuple)) else (v or [])
+    return [str(v)]
+
+
 def from_dict(name: str, d: dict) -> Role:
-    tools = d.get("allowed_tools") or []
-    if isinstance(tools, str):
-        tools = [t.strip() for t in tools.split(",") if t.strip()]
-    plugins = d.get("plugin_dirs") or []
-    if isinstance(plugins, str):
-        plugins = [p.strip() for p in plugins.split(",") if p.strip()]
+    """从 yaml/dict 造角色：**宽容**是这条路径的本职（种子目录里可能有手抖的坏文件），
+    读不懂就退回默认值而不是抛——Role 本身是严格的，宽容只到这里为止。
+    """
     try:
         max_turns = int(d.get("max_turns") or 0)
     except (TypeError, ValueError):
@@ -318,16 +316,16 @@ def from_dict(name: str, d: dict) -> Role:
     except ValueError:
         base_url = ""
     return Role(
-        name=name,
+        name=str(name or ""),
         prompt=str(d.get("prompt") or ""),
         goal=str(d.get("goal") or ""),
         backstory=str(d.get("backstory") or ""),
         model=str(d.get("model") or config.DEFAULT_MODEL),
         effort=str(d.get("effort") or config.DEFAULT_EFFORT),
         permission_mode=str(d.get("permission_mode") or "acceptEdits"),
-        allowed_tools=list(tools),
+        allowed_tools=_as_list(d.get("allowed_tools")),
         mcp_config=str(d.get("mcp_config") or ""),
-        plugin_dirs=list(plugins),
+        plugin_dirs=_as_list(d.get("plugin_dirs")),
         auto_start=str(d.get("auto_start", "true")).lower() not in ("false", "no", "0"),
         wake_on=str(d.get("wake_on") or "@me"),
         max_turns=max_turns,
@@ -372,88 +370,30 @@ def to_yaml(role: Role) -> str:
     return "\n".join(lines) + "\n"
 
 
-# ---- SQLite 存储：字段即列，缓存按写入版本号失效 ---------------------------
+# ---------------------------------------------------------------- 仓储（ORM）
 
-_JSON_FIELDS = ("allowed_tools", "plugin_dirs")     # 列表字段存 JSON 文本
-_INT_FIELDS = ("auto_start", "max_turns")           # 布尔与整数存 INTEGER
-_VERSION_KEY = "roles_version"                      # 每次写入 +1，registry 靠它判缓存是否过期
-_SEED_KEY = "roles_seeded"                          # 种子只导一次的记账
+_VERSION_KEY = "roles_version"          # 每次写入 +1，registry 靠它判缓存是否过期
+_SEED_KEY = "roles_seeded"              # 种子只导一次的记账
 
 _READY = False
 _CACHE: dict[str, Role] = {}
 _CACHE_V = -1
 
 
-def _column(name: str) -> str:
-    """Role 字段 → 列定义。"""
-    if name == "name":
-        return "name TEXT PRIMARY KEY"
-    if name in _INT_FIELDS:
-        return f"{name} INTEGER NOT NULL DEFAULT {'1' if name == 'auto_start' else '0'}"
-    return f"{name} TEXT NOT NULL DEFAULT ''"
+def _upsert(s: Session, role: Role) -> None:
+    """在调用方的事务里写整行（save 与种子导入共用这一条语句）。
+
+    主键 name 不参与 UPDATE SET；写完顺手推进缓存版本号，和行变更同一个事务落。
+    """
+    vals = models.role_values(role, updated=db.now_iso())
+    stmt = sqlite_insert(RoleRow).values(**vals)
+    s.execute(stmt.on_conflict_do_update(
+        index_elements=["name"],
+        set_={k: getattr(stmt.excluded, k) for k in vals if k != "name"}))
+    bus.bump(s, _VERSION_KEY)
 
 
-def _columns() -> list[str]:
-    return [_column(f) for f in _FIELDS] + ["updated TEXT NOT NULL DEFAULT ''"]
-
-
-def _ensure_table(c) -> None:
-    """建表；老库缺列就 ALTER 补上（新列走 DEFAULT，存量行自动补齐）。"""
-    exists = c.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='roles'").fetchone()
-    if not exists:
-        c.execute("CREATE TABLE roles (" + ", ".join(_columns()) + ")")
-        return
-    have = {r["name"] for r in c.execute("PRAGMA table_info(roles)")}
-    for col in _columns():
-        if col.split(" ", 1)[0] not in have:
-            c.execute(f"ALTER TABLE roles ADD COLUMN {col}")
-
-
-def _encode(role: Role) -> list:
-    out = []
-    for f in _FIELDS:
-        v = getattr(role, f)
-        out.append(json.dumps(v, ensure_ascii=False) if f in _JSON_FIELDS else v)
-    return out
-
-
-def _json_list(raw) -> list[str]:
-    if not raw:
-        return []
-    if isinstance(raw, list):
-        return [str(x) for x in raw]
-    try:
-        d = json.loads(raw)
-    except (json.JSONDecodeError, TypeError):
-        return [s.strip() for s in str(raw).split(",") if s.strip()]   # 手写的裸列表兜底
-    return [str(x) for x in d] if isinstance(d, list) else ([str(d)] if d else [])
-
-
-def _row_to_role(r) -> Role:
-    kw: dict = {}
-    for f in _FIELDS:
-        v = r[f] if f in r.keys() else None
-        if f in _JSON_FIELDS:
-            kw[f] = _json_list(v)
-        elif f in _INT_FIELDS:
-            kw[f] = bool(int(v or 0)) if f == "auto_start" else int(v or 0)
-        else:
-            kw[f] = "" if v is None else str(v)
-    return Role(**kw)
-
-
-def _upsert(c, role: Role) -> None:
-    """在调用方的事务里写一行（save 与种子导入共用这一条 SQL）。"""
-    cols = ", ".join(_FIELDS)
-    ph = ", ".join("?" for _ in _FIELDS)
-    upd = ", ".join(f"{f}=excluded.{f}" for f in _FIELDS if f != "name")
-    c.execute(f"INSERT INTO roles({cols},updated) VALUES({ph},?) "
-              f"ON CONFLICT(name) DO UPDATE SET {upd},updated=excluded.updated",
-              [*_encode(role), bus.now_iso()])
-    bus.bump(c, _VERSION_KEY)
-
-
-def _import_dir(c, d: Path, *, overwrite: bool = False) -> int:
+def _import_dir(s: Session, d: Path, *, overwrite: bool = False) -> int:
     """把目录里的 yaml 写进库（只动库，不动文件），返回角色数。"""
     if not d.is_dir():
         return 0
@@ -466,21 +406,22 @@ def _import_dir(c, d: Path, *, overwrite: bool = False) -> int:
         name = str(data.get("name") or p.stem).strip()
         if not name_ok(name):
             continue
-        old = c.execute("SELECT auth_token, api_key FROM roles WHERE name=?", (name,)).fetchone()
+        old = s.execute(select(RoleRow.auth_token, RoleRow.api_key)
+                        .where(RoleRow.name == name)).first()
         if old is not None and not overwrite:
             continue
         role = from_dict(name, data)
         if old is not None:
             # 导出的 yaml 按设计不含密钥；--overwrite 回灌备份时不能把库里配好的钥匙清空
-            role.auth_token = role.auth_token or str(old["auth_token"] or "")
-            role.api_key = role.api_key or str(old["api_key"] or "")
-        _upsert(c, role)
+            role.auth_token = role.auth_token or str(old.auth_token or "")
+            role.api_key = role.api_key or str(old.api_key or "")
+        _upsert(s, role)
         n += 1
     return n
 
 
 def _ensure_ready() -> None:
-    """建表 + 首次建库时导入 roles/*.yaml 种子（每进程只做一次）。
+    """首次建库时导入 roles/*.yaml 种子（每进程只做一次），表由 db.migrate() 建。
 
     记账写在 meta.roles_seeded：哪怕种子目录是空的也照样记，这样你从库里删掉
     一个角色后，下次启动不会被旧 yaml "复活"。
@@ -488,16 +429,15 @@ def _ensure_ready() -> None:
     global _READY
     if _READY:
         return
-    with bus.tx() as c:
-        _ensure_table(c)
-        if not c.execute("SELECT 1 FROM meta WHERE key=?", (_SEED_KEY,)).fetchone():
-            _import_dir(c, config.ROLES_DIR)
-            c.execute("INSERT OR IGNORE INTO meta(key,value) VALUES(?,?)", (_SEED_KEY, "1"))
+    with db.tx() as s:
+        if s.get(MetaRow, _SEED_KEY) is None:
+            _import_dir(s, config.ROLES_DIR)
+            s.add(MetaRow(key=_SEED_KEY, value="1"))
     _READY = True
 
 
 def reset_process_state() -> None:
-    """丢掉本进程的角色缓存与建表标记——自检换库（bus.reconnect）后必须调。"""
+    """丢掉本进程的角色缓存与建库标记——自检换库（bus.reconnect）后必须调。"""
     global _READY, _CACHE, _CACHE_V
     _READY = False
     _CACHE = {}
@@ -512,8 +452,8 @@ def save(role: Role) -> str:
     role.model = (role.model or "").strip() or config.DEFAULT_MODEL
     role.effort = (role.effort or "").strip() or config.DEFAULT_EFFORT
     _ensure_ready()
-    with bus.tx() as c:
-        _upsert(c, role)
+    with db.tx() as s:
+        _upsert(s, role)
     return role.name
 
 
@@ -526,31 +466,37 @@ def load(name: str) -> Role | None:
     if not name_ok(name):
         return None
     _ensure_ready()
-    row = bus.read("SELECT * FROM roles WHERE name=?", (name,))
-    return _row_to_role(row) if row else None
+    with db.ro() as s:
+        row = s.get(RoleRow, name)
+        return row.to_role() if row is not None else None
 
 
 def delete(name: str) -> bool:
-    """从库里删掉一个角色，返回是否真删了。"""
+    """从库里删掉一个角色，返回是否真删了（没删到就不推进版本号）。"""
     if not name_ok(name):
         return False
     _ensure_ready()
-    cur = bus.write("DELETE FROM roles WHERE name=?", (name,))
-    if cur.rowcount:
+    with db.tx() as s:
+        hit = s.execute(sa_delete(RoleRow).where(RoleRow.name == name)).rowcount
+    if hit:
         bus.meta_bump(_VERSION_KEY)
-    return bool(cur.rowcount)
+    return bool(hit)
 
 
 def list_names() -> list[str]:
+    """花名册（按名字排序）。这条不缓存：调度器每秒问的是 registry()，
+    而这个在角色增删后要立刻反映到前端与播报里。"""
     _ensure_ready()
-    return [r["name"] for r in bus.query("SELECT name FROM roles ORDER BY name")]
+    with db.ro() as s:
+        return list(s.scalars(select(RoleRow.name).order_by(RoleRow.name)).all())
 
 
 def registry() -> dict[str, Role]:
     """全部角色的缓存视图。**返回的是共享对象，只读用**（要改就调 load()）。
 
-    调度器主循环每秒要问「谁是 leader / 谁能上岗」，逐次 SELECT + 解码纯属浪费；
-    这里按写入版本号失效，命中只花一次主键查询。
+    调度器主循环每秒要问「谁是 leader / 谁能上岗」，逐次全表读 + 解码纯属浪费；
+    这里按写入版本号失效，命中只花一次主键读。缓存里放的是 Role 记录，
+    不是 ORM 行——库对象不出会话，身份映射就不会跨请求复活。
     """
     global _CACHE, _CACHE_V
     _ensure_ready()
@@ -559,8 +505,9 @@ def registry() -> dict[str, Role]:
     except (TypeError, ValueError):
         v = -1
     if v != _CACHE_V:
-        _CACHE = {r["name"]: _row_to_role(r) for r in
-                  bus.query("SELECT * FROM roles ORDER BY name")}
+        with db.ro() as s:
+            _CACHE = {r.name: r.to_role() for r in
+                      s.scalars(select(RoleRow).order_by(RoleRow.name)).all()}
         _CACHE_V = v
     return _CACHE
 
@@ -574,14 +521,20 @@ def load_all() -> dict[str, Role]:
     return registry()
 
 
-# ---- 种子导入 / 导出 ------------------------------------------------------
+def columns() -> tuple[str, ...]:
+    """roles 表的列名（自检用它对齐 Role 的字段，防止加字段漏加列）。"""
+    return tuple(c.name for c in RoleRow.__table__.columns)
+
+
+# ---------------------------------------------------------------- 种子导入 / 导出
+
 
 def import_yaml_dir(src: Path | str | None = None, *, overwrite: bool = False) -> int:
     """把一批 yaml 导进库（文件保持不变）。overwrite=True 时同名覆盖。"""
     d = Path(src) if src else config.ROLES_DIR
     _ensure_ready()
-    with bus.tx() as c:
-        return _import_dir(c, d, overwrite=overwrite)
+    with db.tx() as s:
+        return _import_dir(s, d, overwrite=overwrite)
 
 
 def export_yaml_dir(dst: Path | str | None = None) -> int:
