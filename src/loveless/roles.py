@@ -166,6 +166,16 @@ def wakeable(role: Role | None) -> bool:
     return bool(role) and role.auto_start and role.wake_on != "off"
 
 
+def remembers(role: Role | None) -> bool:
+    """这个角色开没开长期记忆。yaml 里写 on/true/yes 都算开（解析器给的是字符串）。"""
+    return bool(role) and str(role.memory).strip().lower() in ("on", "true", "yes", "1")
+
+
+def _block(key: str, text: str) -> list[str]:
+    """多行字段一律用块标量：裸写成 `key: 第一行` 会把换行丢掉，后续行还会被当成新键。"""
+    return [f"{key}: |"] + ["  " + ln for ln in (text or "").splitlines()]
+
+
 def from_dict(name: str, d: dict) -> Role:
     tools = d.get("allowed_tools") or []
     if isinstance(tools, str):
@@ -216,13 +226,11 @@ def to_yaml(role: Role) -> str:
         lines += [f"  - {p}" for p in role.plugin_dirs]
     if role.memory:
         lines.append(f"memory: {role.memory}")
-    lines.append("prompt: |")
-    lines += ["  " + ln for ln in (role.prompt or "").splitlines()]
+    lines += _block("prompt", role.prompt)
     if role.goal:
-        lines.append(f"goal: {role.goal}")
+        lines += _block("goal", role.goal)
     if role.backstory:
-        lines.append("backstory: |")
-        lines += ["  " + ln for ln in (role.backstory or "").splitlines()]
+        lines += _block("backstory", role.backstory)
     return "\n".join(lines) + "\n"
 
 

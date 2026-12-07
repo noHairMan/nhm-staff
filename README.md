@@ -46,7 +46,7 @@ cd src/oldmony && npm run dev    # 前端：http://localhost:5173
 ```
 
 只想试一轮接力：`uv run loveless start --once`。看群聊：`uv run loveless tail`。
-全部子命令：`uv run loveless --help`（`up` / `start` / `api` / `dev` / `say` / `tail` / `roles` / `add`）。
+全部子命令：`uv run loveless --help`（`up` / `start` / `api` / `dev` / `say` / `tail` / `roles` / `add` / `selftest`）。
 
 > 命令名 `loveless` 来自 `pyproject.toml` 的 `[project.scripts]`，`uv run` 会自动同步环境，所以
 > `uv run loveless ...` 直接可用。等价写法：`uv run python -m loveless ...`。
@@ -60,6 +60,20 @@ cd src/oldmony && npm run dev    # 前端：http://localhost:5173
 - **失败不丢消息**：429 一类的失败不推进已读水位，播报一句后由调度器按退避（读 429 里的 `retry in Ns`）补跑。
   `sys`/`error` 播报不触发唤醒——否则「失败→播报→又唤醒」会烧穿配额。
 - **角色即配置**：改 `roles/xxx.yaml` 或在前端「角色包」页编辑，保存即生效，不用重启。
+- **长期记忆**：角色 yaml 里 `memory: on` 才启用。员工回复中的 `🧠 一句话` 会被提取，存进
+  `.loveless/memories/<角色>.json`（上限 20 条，同内容去重、原子写），下次唤醒拼进系统提示词。
+- **目标与背景**：`goal:` / `backstory:` 是可选块，分别拼成「## 你的目标」「## 你的背景」；
+  多行内容一律走块标量，`loveless add` 存盘再读回来不会掉换行。
+
+## 回归自检
+
+```bash
+uv run loveless selftest      # 24 项检查，全绿打印 24/24 PASS，退出码 0
+```
+
+只测纯逻辑：记忆读写（去重 / 裁剪 / 截断文件恢复 / 并发写不丢条）、角色包 yaml 往返
+（多行 goal、`wake_on: "*"`、列表字段）、系统提示词拼装。它跑在临时目录里，
+不启动 claude、不联网、不碰 `.loveless/` 与 `roles/` 的真实状态。
 
 ## 常用环境变量
 

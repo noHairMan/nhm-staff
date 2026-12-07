@@ -15,7 +15,7 @@ import subprocess
 import threading
 import time
 
-from . import bus, config, roles
+from . import bus, config, memory, roles
 
 _throttle = threading.Lock()
 _last_call = 0.0
@@ -42,14 +42,13 @@ def build_prompt(room: str, new_msgs: list[bus.Message]) -> str:
 
 
 def system_prompt(role: roles.Role, roster: list[str]) -> str:
-    from . import memory
     parts = [role.prompt.rstrip()]
     if role.goal:
         parts.append(f"\n\n## 你的目标\n{role.goal}")
     if role.backstory:
         parts.append(f"\n\n## 你的背景\n{role.backstory}")
     # 注入长期记忆
-    if role.memory == "on":
+    if roles.remembers(role):
         mem_block = memory.format_for_prompt(role.name)
         if mem_block:
             parts.append(f"\n\n{mem_block}")
@@ -125,6 +124,17 @@ def _finish_failed(turn_id: str, room: str, who: str, state: str, err: str, *,
     bus.post(room, config.SYSTEM_SENDER, f"{who} {note}", "error",
              {"turn_id": turn_id, "chain": 0})
     return {"state": state, "reply": "", "mentions": [], "cost_usd": 0.0, "error": err}
+
+
+def save_memories(role: roles.Role, reply: str, turn_id: str) -> int:
+    """把回复里的 🧠 标记落进长期记忆，返回落库条数（同内容会被去重成一条）。
+
+    单独成函数是为了能被自检直接驱动——run_turn 要起 claude 子进程，测不到这一段。
+    """
+    if not roles.remembers(role):
+        return 0
+    return sum(1 for item in memory.extract_from_reply(reply)
+               if memory.append(role.name, item, source=f"turn:{turn_id}"))
 
 
 def run_turn(role: roles.Role, room: str, roster: list[str], trigger: str,
@@ -213,9 +223,6 @@ def run_turn(role: roles.Role, room: str, roster: list[str], trigger: str,
                  {"turn_id": turn_id, "cost_usd": cost, "mentions": mentions,
                   "chain": chain, "model": role.model})
         # 自动提取并保存记忆
-        if role.memory == "on":
-            from . import memory
-            for item in memory.extract_from_reply(reply):
-                memory.append(role.name, item, source=f"turn:{turn_id}")
+        save_memories(role, reply, turn_id)
     return {"state": "done", "reply": reply, "mentions": mentions, "cost_usd": cost,
             "session_id": sid, "noop": noop}

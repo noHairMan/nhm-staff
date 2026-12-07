@@ -303,6 +303,13 @@ def add(name: str, prompt: str | None, prompt_file: str | None, model: str | Non
     click.echo(f"已保存角色 {name} → {p}")
 
 
+@cli.command(context_settings=HELP_OPTION_NAMES)
+def selftest() -> None:
+    """回归自检：只测纯逻辑（记忆/角色包/提示词拼装），不起 claude、不联网、不碰真实状态。"""
+    from . import selftest as st
+    raise SystemExit(st.main())
+
+
 def main(argv: list[str] | None = None) -> int:
     """供 loveless/__main__.py 与旧代码调用：返回退出码。"""
     try:
