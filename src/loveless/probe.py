@@ -194,15 +194,12 @@ class _Ctx:
         base = self.base()
         if not base:
             return self.done(False, "invalid", None,
-                             "这个角色没填 base_url：快速测试只测角色自己配的网关，"
-                             "不去猜 CLI 的环境变量。填上网关地址，或改用深度测试（起一次 claude，"
-                             "由 CLI 自己的环境/登录态决定上游）。")
+                             "没填 base_url：快速测试需要一个网关地址。填上它，或改用深度测试。")
         auth = self.role.auth_token
         key = self.role.api_key
         if not auth and not key:
             return self.done(False, "invalid", None,
-                             "没配密钥：auth_token 与 api_key 至少要有一个才能做快速测试；"
-                             "想测「不配密钥、靠 claude 自己的登录态」就用深度测试。")
+                             "没配密钥：填 auth_token 或 api_key 才能做快速测试，或改用深度测试。")
         headers = {"content-type": "application/json", "anthropic-version": _VERSION_HEADER}
         if auth:
             headers["authorization"] = f"Bearer {auth}"

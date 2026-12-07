@@ -130,9 +130,9 @@ function create() {
 }
 
 function secretHint(set: boolean, hint: string) {
-  // 「留空」的语义要讲准：不是"沿用应用的全局配置"（应用不读 ANTHROPIC_*），
-  // 而是"这一项不注入，交给 claude CLI 自己的环境/登录态"。
-  return set ? `已配置 ····${hint}（留空保持不变）` : '留空 = 不注入，由 claude 自己决定'
+  // 留空的语义只讲用户关心的结果：这一项不单独设，用 claude 自己已有的配置。
+  // 别在界面上讲环境变量命名空间之类的实现细节，页面上没人要读。
+  return set ? `已配置 ····${hint}（留空保持不变）` : '留空 = 用 claude 已有的配置'
 }
 
 function clearSecret(which: 'token' | 'key') {
@@ -369,8 +369,7 @@ onMounted(() => {
       </div>
 
       <h3>上游网关</h3>
-      <p class="note">填了就只影响这一个角色；留空则由 <code>claude</code> 自己的环境 / 登录态决定上游
-        （<code>ANTHROPIC_*</code> 是给 CLI 的，应用不拿它当配置）。</p>
+      <p class="note">填了就只影响这一个角色；留空则用 <code>claude</code> 自己已有的配置。</p>
       <div class="field">
         <label>Base URL<span v-if="!editing.base_url.trim()" class="dim">（未配置）</span></label>
         <input v-model="editing.base_url" placeholder="https://gateway:4443" autocomplete="off" />
@@ -386,7 +385,7 @@ onMounted(() => {
         <input type="password" v-model="editing.auth_token" autocomplete="new-password"
                @input="tokenCleared = false"
                :placeholder="secretHint(editing.auth_token_set, editing.auth_token_hint)" />
-        <p v-if="tokenCleared" class="warn">保存后这个角色不再自带 Bearer，上游由 claude 自己的配置决定。</p>
+        <p v-if="tokenCleared" class="warn">保存后这个角色不再自带 Bearer，改用 claude 已有的配置。</p>
       </div>
       <div class="field">
         <div class="lb">
@@ -397,10 +396,9 @@ onMounted(() => {
         <input type="password" v-model="editing.api_key" autocomplete="new-password"
                @input="keyCleared = false"
                :placeholder="secretHint(editing.api_key_set, editing.api_key_hint)" />
-        <p v-if="keyCleared" class="warn">保存后这个角色不再自带 x-api-key，上游由 claude 自己的配置决定。</p>
+        <p v-if="keyCleared" class="warn">保存后这个角色不再自带 x-api-key，改用 claude 已有的配置。</p>
       </div>
-      <div v-if="!hasOwnKey" class="note">两套密钥都没填：快速测试没法测（它只测这个角色自己配的配置），
-        请填一把密钥，或改用深度测试。</div>
+      <div v-if="!hasOwnKey" class="note">还没填这个角色的密钥，快速测试测不了：填一把密钥，或改用深度测试。</div>
 
       <h3>连通性测试</h3>
       <div class="field">
