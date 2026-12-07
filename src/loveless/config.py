@@ -119,11 +119,9 @@ MIN_CALL_INTERVAL = float(setting("MIN_INTERVAL", "12"))
 RETRY_COOLDOWN = float(setting("RETRY_COOLDOWN", "120"))
 RETRY_COOLDOWN_CAP = float(setting("RETRY_COOLDOWN_CAP", "600"))
 
-# 连通性测试：配置角色时验证「网关 + 密钥 + 模型」这三件套能不能真打通。
-# QUICK 只打一次上游 /v1/messages（秒级，保存前就能点）；DEEP 真的起一次 claude -p，
-# 连 CLI 的模型别名映射（ANTHROPIC_DEFAULT_*_MODEL）都一并验了，代价是一次完整往返。
+# 连通性测试：配置角色时验证「网关 + 密钥 + 模型」能不能真打通。
+# 只做一次最小化探测——往上游发一个 max_tokens=1 的 ping，不起 claude、不占员工配额。
 PROBE_TIMEOUT = float(setting("PROBE_TIMEOUT", "20"))
-PROBE_DEEP_TIMEOUT = float(setting("PROBE_DEEP_TIMEOUT", "120"))
 # 自建网关常用自签证书：默认严格校验，报 TLS 错时再按提示打开这个开关。
 PROBE_INSECURE = setting("PROBE_INSECURE", "").strip().lower() in ("1", "true", "yes", "on")
 

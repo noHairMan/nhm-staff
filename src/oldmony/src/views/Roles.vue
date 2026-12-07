@@ -19,8 +19,6 @@ const STAGE_TEXT: Record<string, string> = {
   dns: '域名解析失败',
   connect: '连不上网关',
   invalid: '配置不完整',
-  cli: 'claude 命令行未跑通',
-  error: '探针自身出错',   // api 兜异常时给的，契约没列举，这里补个人话
 }
 
 // 编辑态 = 读视图 + 两个只写不读的密钥草稿（后端永不回传原文，所以初值只能是空）。
@@ -44,7 +42,6 @@ const keyCleared = ref(false)
 const toolsText = ref('')
 const pluginText = ref('')
 
-const deep = ref(false)
 const probing = ref(false)
 const probe = ref<ProbeResult | null>(null)
 
@@ -109,7 +106,6 @@ function startEdit(form: Form) {
   tokenCleared.value = false
   keyCleared.value = false
   probe.value = null
-  deep.value = false     // 换角色就别继承上一次的勾选：深度测试要等一分多钟
   toolsText.value = form.allowed_tools.join(', ')
   pluginText.value = form.plugin_dirs.join(', ')
 }
@@ -217,7 +213,7 @@ async function runProbe() {
   bad.value = false
   try {
     probe.value = await api.probeRole({
-      ...formBody(), name: editing.value.name.trim(), deep: deep.value,
+      ...formBody(), name: editing.value.name.trim(),
     })
   } catch (e) {
     probe.value = failProbe((e as Error).message)
@@ -398,16 +394,13 @@ onMounted(() => {
                :placeholder="secretHint(editing.api_key_set, editing.api_key_hint)" />
         <p v-if="keyCleared" class="warn">保存后这个角色不再自带 x-api-key，改用 claude 已有的配置。</p>
       </div>
-      <div v-if="!hasOwnKey" class="note">还没填这个角色的密钥，快速测试测不了：填一把密钥，或改用深度测试。</div>
+      <div v-if="!hasOwnKey" class="note">还没填这个角色的密钥，测不了：填一把密钥再试。</div>
 
       <h3>连通性测试</h3>
-      <div class="field">
-        <label class="ck"><input type="checkbox" v-model="deep" /> 深度测试（起一次 claude，慢，约 1~2 分钟）</label>
-      </div>
       <div class="tools">
         <button class="btn sec" :disabled="probing || baseUrlBad" @click="runProbe"
                 :title="baseUrlBad ? '先把 Base URL 改成 http(s):// 开头' : ''">
-          {{ probing ? (deep ? '深度测试中…' : '测试中…') : '测试连通性' }}
+          {{ probing ? '测试中…' : '测试连通性' }}
         </button>
         <span v-if="probe" class="note">
           {{ fmtTime(probe.checked_at) }} · {{ probe.probed.base_url || '未配网关' }}

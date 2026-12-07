@@ -39,7 +39,7 @@ export const api = {
   deleteRole: (name: string) =>
     req<{ ok: boolean; name: string }>(`/api/roles/${encodeURIComponent(name)}`, { method: 'DELETE' }),
   // 连通性测试用「表单当前值」测，不落库；name 为空或库里没这个名，后端就按 body 拼临时角色去测。
-  probeRole: (body: RolePatch & { name?: string; deep?: boolean }) =>
+  probeRole: (body: RolePatch & { name?: string }) =>
     req<ProbeResult>('/api/roles/probe', { method: 'POST', body: JSON.stringify(body) }),
   wake: (name?: string, note?: string) => {
     const q = new URLSearchParams()

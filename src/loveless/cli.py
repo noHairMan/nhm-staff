@@ -9,7 +9,7 @@
     uv run loveless say "任务内容"          # 以老板身份往群里发一条
     uv run loveless tail                   # 打印最近群聊
     uv run loveless roles / add / rm       # 角色包管理（存在 SQLite 的 roles 表里）
-    uv run loveless probe dev --deep       # 连通性测试：网关/密钥/模型能不能打通
+    uv run loveless probe dev              # 连通性测试：网关/密钥/模型能不能打通（一次 ping）
     uv run loveless roles-import/export    # yaml 只是种子与备份格式
 
 装好依赖后也可以直接 `.venv\\Scripts\\loveless.exe <子命令>`；
@@ -370,12 +370,11 @@ def rm(name: str, yes: bool) -> None:
 @click.option("--token", default=None, help="Bearer 密钥（配合 --base-url 测未落库的配置）")
 @click.option("--api-key", "api_key", default=None, help="x-api-key 密钥")
 @click.option("--model", default=None, help="模型别名")
-@click.option("--deep", is_flag=True, help="起一次真的 claude -p，连 CLI 模型别名一起验")
 def probe(name: str | None, base_url: str | None, token: str | None, api_key: str | None,
-          model: str | None, deep: bool) -> None:
+          model: str | None) -> None:
     """连通性测试：`probe dev` 测已存角色，或 `probe --base-url ... --token ...` 测没存起来的配置。
 
-    只发一个 max_tokens=1 的 ping（--deep 才起 claude），绝不落库、不占轮次、不进群聊。
+    只往上游发一个 max_tokens=1 的 ping，绝不落库、不占轮次、不进群聊、不起 claude。
     """
     from . import probe as probe_mod
 
@@ -391,7 +390,7 @@ def probe(name: str | None, base_url: str | None, token: str | None, api_key: st
         raise SystemExit(2)
 
     try:
-        res = probe_mod.probe(r, deep=deep)
+        res = probe_mod.probe(r)
     except Exception as e:             # 探针没兜住的异常：给一行结论就行，别甩 traceback
         click.echo(f"✗ [http] 探针没能跑起来：{type(e).__name__} {e}", err=True)
         raise SystemExit(1) from None

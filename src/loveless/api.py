@@ -20,8 +20,8 @@ from pydantic import BaseModel, Field
 
 from . import bus, config, roles
 
-# 深度探针会真起一次 claude（最长 config.PROBE_DEEP_TIMEOUT 秒，且真花上游配额），
-# 而 /api/roles/probe 无鉴权、谁都能连点。同一角色同时只放一个探针进去。
+# 探针虽然只是一次 ping，但 /api/roles/probe 无鉴权、谁都能连点，而且最长阻塞
+# config.PROBE_TIMEOUT 秒。同一角色同时只放一个进去。
 _PROBE_BUSY: set[str] = set()
 _PROBE_LOCK = threading.Lock()
 
@@ -110,7 +110,6 @@ class RoleBody(BaseModel):
 
 class ProbeBody(RoleBody):
     name: str | None = None            # 已存角色名；空或不存在 = 只拿 body 拼一个临时候选去测
-    deep: bool = False                 # 深度探针：真起一次 claude -p，连 CLI 模型别名一起验
 
 
 def _scrub(role: roles.Role, text: str) -> str:
@@ -127,8 +126,7 @@ def _probe_summary(role: roles.Role) -> dict:
 def _probe_busy(role: roles.Role) -> dict:
     """同一角色已有探针在跑时的返回体（形状与探针结果一致，前端不用特殊处理）。"""
     return {"ok": False, "stage": "http", "status": None, "latency_ms": 0,
-            "detail": "这个角色已有一个测试在跑（深度测试最长要等约 "
-                      f"{config.PROBE_DEEP_TIMEOUT:.0f}s），等它结束再点。",
+            "detail": f"这个角色已有一个测试在跑（最长 {config.PROBE_TIMEOUT:.0f}s），等它结束再点。",
             "checked_at": bus.now_iso(), "probed": _probe_summary(role)}
 
 
@@ -238,11 +236,12 @@ def create_app() -> FastAPI:
     def probe_role(body: ProbeBody) -> dict:
         """连通性测试：只回答「这套网关+密钥+模型能不能打通」，一个字节都不落库。
 
-        同步阻塞是故意的——快速探针最多 20s、深度最多 120s，本地工具点一下等得起，
-        换来的是「保存前就能验证」，不用先写脏配置再靠 worker 失败去反推。
+        就一次 max_tokens=1 的 ping，最多 config.PROBE_TIMEOUT 秒——不起 claude、不占员工
+        配额，所以填表途中也能反复点。同步阻塞是故意的：本地工具点一下等得起，换来的是
+        「保存前就能验证」，不用先写脏配置再靠 worker 失败去反推。
         """
         name = (body.name or "").strip()
-        patch = body.model_dump(exclude={"name", "deep"})
+        patch = body.model_dump(exclude={"name"})
         try:
             cand = _candidate(name, patch)
         except ValueError as e:      # base_url 非法，或把密钥塞进了 URL 的 userinfo
@@ -254,7 +253,7 @@ def create_app() -> FastAPI:
             _PROBE_BUSY.add(busy_key)
         try:
             from . import probe as probe_mod         # 懒加载：只有点测试按钮才需要它
-            res = probe_mod.probe(cand, deep=body.deep)
+            res = probe_mod.probe(cand)
         except Exception as e:       # 探针内部已吞掉一切异常，这里只兜"实现被改坏"这种情况
             res = {"ok": False, "stage": "http", "status": None, "latency_ms": 0,
                    "detail": f"探针没能跑起来：{type(e).__name__} {e}", "checked_at": bus.now_iso()}

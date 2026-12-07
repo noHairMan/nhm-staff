@@ -68,12 +68,10 @@ cd src/oldmony && npm run dev    # 前端：http://localhost:5173
   由 `claude` 按它自己的配置（环境里已有的 `ANTHROPIC_*` 或本机登录态）走。
   所以「组长走便宜网关、开发走配额宽的网关」是配置问题，不用改代码。
   密钥只进库、不进导出文件、不进接口响应（读接口只回 `*_set` 与尾 4 位）；`.loveless/` 已在 `.gitignore` 里。
-- **连通性测试**：前端角色页的「测试连通性」按钮 / `loveless probe <角色>`。快速模式直接打一次
-  上游 `/v1/messages`（秒级，能区分网关不通 / TLS / 密钥被拒 / 模型名不对 / 限流），
-  `--deep`（前端的深度测试勾选）真的起一次 `claude -p`，连 CLI 的模型别名映射一起验——
-  报错里会给出**最终解析成的模型名**，例如 `--model sonnet` 经 `ANTHROPIC_DEFAULT_SONNET_MODEL`
-  变成 `fast` 后网关认不认，一测就知道。
-  未保存的表单值也能测，探针不落库、不发群消息、不参与全局节流。
+- **连通性测试**：前端角色页的「测试连通性」按钮 / `loveless probe <角色>`。**只做最小化探测**——
+  往上游打一个 `max_tokens=1` 的 ping 就收工（秒级，能区分网关不通 / TLS / 密钥被拒 / 模型名不对 / 限流），
+  不起 `claude` 子进程、不占员工配额、不落库、不发群消息，所以填表途中可以反复点。
+  未保存的表单值也能测；同一角色同时只放一个探针。
 - **长期记忆**：角色的 `memory` 填 `on` 才启用。员工回复中的 `🧠 一句话` 会被提取，存进
   `.loveless/memories/<角色>.json`（上限 20 条，同内容去重、原子写），下次唤醒拼进系统提示词。
 - **目标与背景**：`goal` / `backstory` 可选，分别拼成「## 你的目标」「## 你的背景」；
@@ -113,8 +111,7 @@ uv run loveless selftest      # 全绿打印 n/n PASS，退出码 0
 | `LOVELESS_RETRY_COOLDOWN` | 120 | 彻底失败后的补跑间隔（有 429 提示时以提示为准） |
 | `LOVELESS_DATA_DIR` | .loveless | SQLite（含角色表与密钥）与会话水位 |
 | `LOVELESS_DEFAULT_MODEL` / `LOVELESS_DEFAULT_EFFORT` | Fast / medium | 角色没填 `model` / `effort` 时的兜底 |
-| `LOVELESS_PROBE_TIMEOUT` | 20 | 连通性快速测试的 HTTP 超时（秒） |
-| `LOVELESS_PROBE_DEEP_TIMEOUT` | 120 | 深度测试起一次 `claude -p` 的超时（秒） |
+| `LOVELESS_PROBE_TIMEOUT` | 20 | 连通性测试打上游 `/v1/messages` 的超时（秒） |
 | `LOVELESS_PROBE_INSECURE` | 空 | 设 1 跳过 TLS 校验，自建网关用自签证书时才需要 |
 
 角色的 `base_url` / `auth_token` / `api_key` 不在 `.env` 里配——那是全局兜底值，

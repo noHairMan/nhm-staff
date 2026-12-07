@@ -2,7 +2,7 @@
 
 覆盖三块：长期记忆读写、角色落库（SQLite 的 roles 表 + 每角色独立网关/密钥）、
 连通性探针的判定表。不起 claude、不联网、不碰真实的 .loveless/ 与 roles/。
-探针靠替换 probe._post / probe._run_cli 两个接缝来跑，全部离线。
+探针靠替换 probe._post 这个接缝来跑，全部离线。
 所有期望值都是手写字面量，不由被测函数算出——断言必须能失败。
 """
 
@@ -12,7 +12,6 @@ import json
 import os
 import socket
 import ssl
-import subprocess
 import tempfile
 import threading
 import traceback
@@ -612,16 +611,6 @@ def _stub_post(**cases):
     return fake
 
 
-# claude -p --output-format json 的真实形状（单行 JSON，前面可能混着别的输出）
-CLI_OK = ('{"type":"system","subtype":"init","session_id":"s0"}\n'
-          '{"type":"result","subtype":"success","is_error":false,"duration_ms":1830,'
-          '"duration_api_ms":1500,"num_turns":1,"result":"OK","total_cost_usd":0.0021,'
-          '"session_id":"7b0a1c2d-3e4f-5a6b-7c8d","uuid":"f1e2d3c4","api_error_status":null}')
-CLI_ERR = ('{"type":"result","subtype":"error_during_execution","is_error":true,'
-           '"duration_ms":900,"num_turns":0,"result":"429 rate limit exceeded",'
-           '"total_cost_usd":0,"session_id":"","api_error_status":429}')
-
-
 def _probe_role(**kw):
     """一个填好网关三件套的候选角色（不落库，探针本来就不许写库）。"""
     kw.setdefault("base_url", GW)
@@ -721,7 +710,7 @@ def t_probe_ignores_process_env() -> None:
     assert blank.calls == [], f"探针拿进程环境的 ANTHROPIC_BASE_URL 去测了：{blank.calls}"
     assert (res2["ok"], res2["stage"]) == (False, "invalid"), res2
     assert res2["probed"]["base_url"] == "" and res2["probed"]["has_auth"] is False, res2["probed"]
-    assert "深度测试" in res2["detail"], res2["detail"]     # 引导去测真正会生效的那条路
+    assert "base_url" in res2["detail"], res2["detail"]     # 指回那个该填的字段，别只说"不行"
     assert "global.test" not in json.dumps(res2, ensure_ascii=False), res2
 
 
@@ -739,7 +728,7 @@ def t_probe_requires_base_or_credentials() -> None:
     assert "没配密钥" in nokey["detail"], nokey["detail"]
     for res in (nobase, nokey, nothing):
         assert (res["ok"], res["stage"]) == (False, "invalid"), res
-        assert res["status"] is None and "深度测试" in res["detail"], res["detail"]
+        assert res["status"] is None and "填" in res["detail"], res["detail"]
 
 
 def t_probe_post_signature() -> None:
@@ -910,85 +899,8 @@ def t_probe_result_contract() -> None:
     assert isinstance(res["latency_ms"], int) and res["latency_ms"] >= 0, res["latency_ms"]
     assert res["checked_at"].count("-") == 2 and "T" in res["checked_at"], res["checked_at"]
     assert res["stage"] in ("invalid", "ok", "auth", "model", "limited", "http", "tls",
-                            "timeout", "dns", "connect", "cli"), res["stage"]
+                            "timeout", "dns", "connect"), res["stage"]
 
-
-def _stub_cli(reply=None, *, rc=0, out="", errtext=""):
-    """假 _run_cli：记下 argv/env/timeout，返回 claude 的三元组，或抛异常。"""
-    calls = []
-
-    def fake(cmd, env, timeout):
-        calls.append({"cmd": cmd, "env": dict(env), "timeout": timeout})
-        if reply is not None:
-            raise reply
-        return rc, out, errtext
-
-    fake.calls = calls                                   # type: ignore[attr-defined]
-    return fake
-
-
-def t_probe_deep_success() -> None:
-    """深度模式起一次 claude：argv 必须是最省的探测形状，提示词走 stdin 不进参数。"""
-    from . import probe
-    stub = _stub_cli(out=CLI_OK)
-    role = _probe_role(model="Fast", auth_token=FAKE_TOKEN)
-    with _no_global_gateway(), _stub(config, "CLAUDE_BIN", "claude"), \
-            _stub(config, "PROBE_DEEP_TIMEOUT", 120.0), _stub(probe, "_run_cli", stub):
-        res = probe.probe(role, deep=True)
-    assert stub.calls[0]["cmd"] == ["claude", "-p", "--output-format", "json", "--model", "Fast",
-                                    "--max-turns", "1", "--permission-mode", "manual"], \
-        stub.calls[0]["cmd"]
-    assert "只回复 OK" not in " ".join(stub.calls[0]["cmd"]), "提示词漏进了 argv"
-    assert stub.calls[0]["timeout"] == 120.0, stub.calls[0]["timeout"]
-    env = stub.calls[0]["env"]
-    assert (env["ANTHROPIC_BASE_URL"], env["ANTHROPIC_AUTH_TOKEN"]) == (GW, FAKE_TOKEN), env
-    assert "ANTHROPIC_API_KEY" not in env, env
-    assert (res["ok"], res["stage"], res["status"]) == (True, "cli", None), res
-    assert "claude 可用" in res["detail"] and "Fast" in res["detail"], res["detail"]
-
-
-def t_probe_deep_failure_branches() -> None:
-    """deep 的四条失败路：报的是能行动的那句话，不是 Python 异常。"""
-    from . import probe
-    with _stub(config, "CLAUDE_BIN", "claude"), _stub(config, "PROBE_DEEP_TIMEOUT", 120.0), \
-            _no_global_gateway():
-        with _stub(probe, "_run_cli", _stub_cli(out=CLI_ERR)):
-            res = probe.probe(_probe_role(), deep=True)
-        assert (res["ok"], res["stage"], res["status"]) == (False, "cli", 429), res
-        assert "claude 报错" in res["detail"] and "429" in res["detail"], res["detail"]
-
-        with _stub(probe, "_run_cli", _stub_cli(rc=1, out="不是 JSON", errtext="usage: claude")):
-            res = probe.probe(_probe_role(), deep=True)
-        assert (res["ok"], res["stage"]) == (False, "cli"), res
-        assert "无法解析" in res["detail"] and "rc=1" in res["detail"], res["detail"]
-
-        with _stub(probe, "_run_cli", _stub_cli(reply=FileNotFoundError(2, "no such file"))):
-            res = probe.probe(_role(name="dev", base_url=GW, auth_token=FAKE_TOKEN), deep=True)
-        assert (res["ok"], res["stage"]) == (False, "cli"), res
-        assert "找不到 claude" in res["detail"], res["detail"]
-
-        with _stub(probe, "_run_cli", _stub_cli(reply=subprocess.TimeoutExpired("claude", 120))):
-            res = probe.probe(_probe_role(), deep=True)
-        assert (res["ok"], res["stage"]) == (False, "timeout"), res
-        assert "120s" in res["detail"], res["detail"]
-
-        with _stub(probe, "_run_cli", _stub_cli(reply=OSError(13, "permission denied"))):
-            res = probe.probe(_probe_role(), deep=True)
-        assert (res["ok"], res["stage"]) == (False, "cli"), res
-
-
-def t_probe_deep_masks_token() -> None:
-    """CLI 有时把请求头回显进 result/stderr：密钥照样不能从 detail 出去。"""
-    from . import probe
-    noisy = ('{"type":"result","subtype":"error","is_error":true,"num_turns":0,'
-             f'"result":"upstream rejected Authorization: Bearer {FAKE_TOKEN}",'
-             '"total_cost_usd":0,"session_id":"","api_error_status":401}')
-    stub = _stub_cli(rc=1, out=noisy, errtext=f"auth_token={FAKE_TOKEN} invalid")
-    with _no_global_gateway(), _stub(probe, "_run_cli", stub):
-        res = probe.probe(_probe_role(), deep=True)
-    assert FAKE_TOKEN not in json.dumps(res, ensure_ascii=False), res
-    assert (res["ok"], res["stage"], res["status"]) == (False, "cli", 401), res
-    assert "claude 报错" in res["detail"], res["detail"]
 
 
 def t_probe_writes_nothing() -> None:
@@ -1006,9 +918,6 @@ def t_probe_writes_nothing() -> None:
     cand = _role(name="ghost", model="Fast", base_url=GW, auth_token=FAKE_TOKEN)
     with _no_global_gateway(), _stub(probe, "_post", _stub_post(status=200, text="{}")):
         assert probe.probe(cand)["ok"] is True
-    with _no_global_gateway(), _stub(config, "CLAUDE_BIN", "claude"), \
-            _stub(probe, "_run_cli", _stub_cli(out=CLI_OK)):
-        assert probe.probe(cand, deep=True)["ok"] is True
     assert counts() == before, f"探针动了库：{before} → {counts()}"
     assert [m["content"] for m in memory.load("dev")] == ["别被我碰"], memory.load("dev")
 
@@ -1016,8 +925,7 @@ def t_probe_writes_nothing() -> None:
 def t_probe_seams_are_real_functions() -> None:
     """打桩完必须还回去：这条按字母序排在其余探针用例之后，谁漏了 finally 就在这里炸。"""
     from . import probe
-    for seam in (probe._post, probe._run_cli):
-        assert seam.__module__ == "loveless.probe", f"{seam.__name__} 还是上一轮的桩"
+    assert probe._post.__module__ == "loveless.probe", "_post 还是上一轮的桩"
 
 
 # ---------------------------------------------------------------- 运行
