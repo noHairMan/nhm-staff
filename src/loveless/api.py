@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import threading
 from datetime import datetime, timezone
 from os import scandir
 from pathlib import Path
@@ -18,6 +19,11 @@ from fastapi.responses import StreamingResponse
 from pydantic import BaseModel, Field
 
 from . import bus, config, roles
+
+# 深度探针会真起一次 claude（最长 config.PROBE_DEEP_TIMEOUT 秒，且真花上游配额），
+# 而 /api/roles/probe 无鉴权、谁都能连点。同一角色同时只放一个探针进去。
+_PROBE_BUSY: set[str] = set()
+_PROBE_LOCK = threading.Lock()
 
 
 def _ok(**kw) -> dict:
@@ -84,6 +90,8 @@ class SayBody(BaseModel):
 
 class RoleBody(BaseModel):
     prompt: str | None = None          # 允许部分更新：没传的字段保持原值
+    goal: str | None = None
+    backstory: str | None = None
     model: str | None = None
     effort: str | None = None
     permission_mode: str | None = None
@@ -93,6 +101,47 @@ class RoleBody(BaseModel):
     plugin_dirs: list[str] | None = None
     auto_start: bool | None = None
     max_turns: int | None = None
+    memory: str | None = None
+    # 独立上游三件套的三态：不传=保持原值，传 ""=清空（回到「由 claude 自己决定上游」），非空=覆盖。
+    base_url: str | None = None
+    auth_token: str | None = None
+    api_key: str | None = None
+
+
+class ProbeBody(RoleBody):
+    name: str | None = None            # 已存角色名；空或不存在 = 只拿 body 拼一个临时候选去测
+    deep: bool = False                 # 深度探针：真起一次 claude -p，连 CLI 模型别名一起验
+
+
+def _scrub(role: roles.Role, text: str) -> str:
+    """外发文本的最后一道密钥过滤：实现只有 roles.mask_secrets 一份，这里只管截断。"""
+    return roles.mask_for(role, text)[:300]
+
+
+def _probe_summary(role: roles.Role) -> dict:
+    """探针摘要：这次到底测的是哪套配置。口径与 probe._Ctx 完全一致——只看角色自己的字段。"""
+    return {"name": role.name, "model": role.model, "base_url": role.base_url,
+            "has_auth": bool(role.auth_token or role.api_key)}
+
+
+def _probe_busy(role: roles.Role) -> dict:
+    """同一角色已有探针在跑时的返回体（形状与探针结果一致，前端不用特殊处理）。"""
+    return {"ok": False, "stage": "http", "status": None, "latency_ms": 0,
+            "detail": "这个角色已有一个测试在跑（深度测试最长要等约 "
+                      f"{config.PROBE_DEEP_TIMEOUT:.0f}s），等它结束再点。",
+            "checked_at": bus.now_iso(), "probed": _probe_summary(role)}
+
+
+def _candidate(name: str, patch: dict) -> roles.Role:
+    """探针用的候选角色：已存角色是基线，body 覆盖上去；库里没有就凭空拼一个。
+
+    临时候选也给个占位 prompt：契约这么定，而且空 prompt 的角色在这套系统里没意义。
+    """
+    saved = roles.load(name) if name and roles.name_ok(name) else None
+    if saved is not None:
+        return roles.merge_update(saved, patch)
+    patch = {**patch, "prompt": patch.get("prompt") or "连通性测试占位"}
+    return roles.merge_update(roles.Role(name=name or "候选"), patch)
 
 
 def create_app() -> FastAPI:
@@ -148,7 +197,8 @@ def create_app() -> FastAPI:
     # ---- 角色包 --------------------------------------------------
     @app.get("/api/roles")
     def list_roles() -> dict:
-        out = [{**roles.to_dict(r),
+        # 必须走 public_dict：auth_token / api_key 原文永不进响应，只回 *_set / *_hint。
+        out = [{**roles.public_dict(r),
                 "cursor_seen": bus.get_cursor(config.ROOM, r.name) is not None}
                for r in roles.load_all().values()]
         return _ok(roles=out)
@@ -157,29 +207,65 @@ def create_app() -> FastAPI:
     def put_role(name: str, body: RoleBody) -> dict:
         if not roles.name_ok(name):
             raise HTTPException(400, "角色名只能用中英文/数字/-/_")
-        r = roles.merge_update(roles.load(name) or roles.Role(name=name), body.model_dump())
+        try:
+            r = roles.merge_update(roles.load(name) or roles.Role(name=name), body.model_dump())
+        except ValueError as e:                      # clean_base_url 拒绝非法网关
+            raise HTTPException(400, str(e))
         if not r.prompt.strip():
             raise HTTPException(400, "prompt 不能为空")
         if r.permission_mode not in roles.PERMISSION_MODES:
             raise HTTPException(400, f"permission_mode 只能 {' / '.join(roles.PERMISSION_MODES)}")
         if r.wake_on not in roles.WAKE_ONS:
             raise HTTPException(400, f"wake_on 只能 {' / '.join(roles.WAKE_ONS)}")
-        p = roles.save(r)
+        roles.save(r)
+        # 播报只说「配没配独立网关」，永不说配的是哪把钥匙。
+        gw = "已配独立网关" if roles.has_credentials(r) else "未配独立上游"
         bus.post(config.ROOM, config.SYSTEM_SENDER,
-                 f"角色包已更新：{name}（model={r.model}, wake_on={r.wake_on}）",
+                 f"角色包已更新：{r.name}（model={r.model}, wake_on={r.wake_on}, {gw}）",
                  "sys", {"role": name})
-        return _ok(path=_rel(p, config.ROOT))
+        return _ok(name=r.name)
 
     @app.delete("/api/roles/{name}")
     def del_role(name: str) -> dict:
         if not roles.name_ok(name):
             raise HTTPException(400, "角色名非法")
-        p = roles.path_for(name)
-        if not p.is_file():
+        if not roles.delete(name):
             raise HTTPException(404, "no such role")
-        p.unlink()
         bus.post(config.ROOM, config.SYSTEM_SENDER, f"角色已移除：{name}", "sys")
         return _ok(name=name)
+
+    @app.post("/api/roles/probe")
+    def probe_role(body: ProbeBody) -> dict:
+        """连通性测试：只回答「这套网关+密钥+模型能不能打通」，一个字节都不落库。
+
+        同步阻塞是故意的——快速探针最多 20s、深度最多 120s，本地工具点一下等得起，
+        换来的是「保存前就能验证」，不用先写脏配置再靠 worker 失败去反推。
+        """
+        name = (body.name or "").strip()
+        patch = body.model_dump(exclude={"name", "deep"})
+        try:
+            cand = _candidate(name, patch)
+        except ValueError as e:      # base_url 非法，或把密钥塞进了 URL 的 userinfo
+            raise HTTPException(400, str(e))
+        busy_key = cand.name or "(未命名)"
+        with _PROBE_LOCK:
+            if busy_key in _PROBE_BUSY:
+                return _probe_busy(cand)
+            _PROBE_BUSY.add(busy_key)
+        try:
+            from . import probe as probe_mod         # 懒加载：只有点测试按钮才需要它
+            res = probe_mod.probe(cand, deep=body.deep)
+        except Exception as e:       # 探针内部已吞掉一切异常，这里只兜"实现被改坏"这种情况
+            res = {"ok": False, "stage": "http", "status": None, "latency_ms": 0,
+                   "detail": f"探针没能跑起来：{type(e).__name__} {e}", "checked_at": bus.now_iso()}
+        finally:
+            with _PROBE_LOCK:
+                _PROBE_BUSY.discard(busy_key)
+        res["detail"] = _scrub(cand, str(res.get("detail", "")))
+        # probed 摘要由探针自己给（它才知道测的是哪套配置）；漏带时按同一口径补一份——
+        # 只认角色自己的字段，探针从不看进程环境里的 ANTHROPIC_*。
+        res.setdefault("probed", _probe_summary(cand))
+        return res
 
     # ---- 运行状态 / 控制 ----------------------------------------
     @app.get("/api/status")

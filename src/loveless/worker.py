@@ -10,7 +10,6 @@
 from __future__ import annotations
 
 import json
-import os
 import subprocess
 import threading
 import time
@@ -154,7 +153,8 @@ def run_turn(role: roles.Role, room: str, roster: list[str], trigger: str,
     args = _build_args(role, roster, sid_saved)
 
     turn_id = bus.turn_start(room, role.name, trigger)
-    env = dict(os.environ)   # config 导入时已把 .env 灌进 os.environ，不必再读一遍
+    # 角色配了自己的网关/密钥就注入进去；没配则原样透传进程环境，由 claude 自己决定上游
+    env = roles.runtime_env(role)
 
     err = ""
     for attempt in range(1, config.RETRIES + 1):
@@ -185,11 +185,15 @@ def run_turn(role: roles.Role, room: str, roster: list[str], trigger: str,
                 f.write("\n--stderr--\n" + proc.stderr[-8000:])
 
         data = _last_result_json(raw)
+        # 失败文本会进群聊 / turns.error / queue_state，那些口子都没鉴权：在源头脱敏，
+        # 别指望每个出口都记得过滤（claude 的报错常把整个网关 URL 或环境变量回显出来）。
         if data is None:
-            err = (f"第 {attempt} 次：无法解析 CLI 输出 (rc={proc.returncode}): "
-                   f"{raw[-300:] or (proc.stderr or '')[-300:]}")
+            err = roles.mask_for(role,
+                                 f"第 {attempt} 次：无法解析 CLI 输出 (rc={proc.returncode}): "
+                                 f"{raw[-300:] or (proc.stderr or '')[-300:]}")
         elif data.get("is_error"):
-            err = f"第 {attempt} 次：{(data.get('result') or '').strip()[:300] or 'is_error'}"
+            err = roles.mask_for(role,
+                                 f"第 {attempt} 次：{(data.get('result') or '').strip()[:300] or 'is_error'}")
         else:
             err = ""
 

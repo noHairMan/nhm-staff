@@ -67,7 +67,7 @@ class Supervisor:
         if not new:
             return 0
         self.seen_id = new[-1].id
-        # registry() 按 mtime 缓存：主循环每秒跳一次，逐条消息 load()+parse 纯属浪费
+        # registry() 按 roles_version 缓存失效：主循环每秒跳一次，逐条消息重新解码角色纯属浪费
         reg = roles.registry()
         roster = list(reg)
         leaders = [n for n, r in reg.items() if r.is_leader and roles.wakeable(r)]

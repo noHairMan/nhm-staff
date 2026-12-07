@@ -4,6 +4,9 @@
 SQLite WAL 模式支持多进程读写。
 
 规矩：INSERT 一律写显式列名（历史上位置式 VALUES 加列炸过一次）。
+
+注：角色表不在这份 _SCHEMA 里——它由 roles.py 按 Role dataclass 自建自迁移，
+避免「加个字段要改两处」。跨模块要写库，一律用本模块的 tx()（共用同一把锁）。
 """
 
 from __future__ import annotations
@@ -12,6 +15,7 @@ import json
 import sqlite3
 import threading
 import uuid
+from contextlib import contextmanager
 from dataclasses import dataclass
 from datetime import datetime, timezone
 
@@ -76,7 +80,8 @@ SCHEMA_VERSION = "2"   # 新增表/索引由 _SCHEMA 的 IF NOT EXISTS 幂等建
 # 主循环每 ~1s 跳一次，20s 没跳就是没在跑。
 SUPERVISOR_LIVE_S = 20.0
 
-_LOCK = threading.Lock()
+# 可重入：跨模块的写事务（tx）里可能再调一次读辅助，非重入锁会当场自锁死。
+_LOCK = threading.RLock()
 _conn: sqlite3.Connection | None = None
 
 
@@ -105,6 +110,77 @@ def db() -> sqlite3.Connection:
 
 def now_iso() -> str:
     return datetime.now(timezone.utc).isoformat(timespec="seconds")
+
+
+@contextmanager
+def tx():
+    """跨模块的写事务：串行拿连接、正常退出提交、异常回滚。
+
+    连接是 check_same_thread=False 共享的那一条，所以任何写库都必须持锁；
+    一个事务里有多条语句（建表 + 导入种子）时用这个，单条语句用 write() 更省事。
+    """
+    with _LOCK:
+        c = db()
+        try:
+            yield c
+            c.commit()
+        except Exception:
+            c.rollback()
+            raise
+
+
+def read(sql: str, params: tuple = ()) -> sqlite3.Row | None:
+    """单行查询（只读，不必开事务）。"""
+    with _LOCK:
+        return db().execute(sql, params).fetchone()
+
+
+def query(sql: str, params: tuple = ()) -> list[sqlite3.Row]:
+    """多行查询（只读）。"""
+    with _LOCK:
+        return db().execute(sql, params).fetchall()
+
+
+def write(sql: str, params: tuple = ()) -> sqlite3.Cursor:
+    """单条写入 + 提交。多条语句要保证原子，用 tx()。"""
+    with _LOCK:
+        c = db()
+        cur = c.execute(sql, params)
+        c.commit()
+        return cur
+
+
+def meta_get(key: str, default: str = "") -> str:
+    row = read("SELECT value FROM meta WHERE key=?", (key,))
+    return row["value"] if row else default
+
+
+def meta_set(key: str, value: str) -> None:
+    write("INSERT INTO meta(key,value) VALUES(?,?) "
+          "ON CONFLICT(key) DO UPDATE SET value=excluded.value", (key, value))
+
+
+def bump(c, key: str) -> None:
+    """在调用方已有的事务里把整数计数 +1（不提交，跟事务一起落）。"""
+    c.execute("INSERT INTO meta(key,value) VALUES(?, '1') "
+              "ON CONFLICT(key) DO UPDATE SET value=CAST(CAST(value AS INTEGER)+1 AS TEXT)",
+              (key,))
+
+
+def meta_bump(key: str) -> int:
+    """独立事务版 +1，返回新值——角色表的缓存版本号就靠它。"""
+    with tx() as c:
+        bump(c, key)
+    return int(meta_get(key, "1"))
+
+
+def reconnect() -> None:
+    """关掉的连接并丢弃，下次 db() 按当前 config.DB_PATH 重开——自检换临时库时用。"""
+    global _conn
+    with _LOCK:
+        if _conn is not None:
+            _conn.close()
+        _conn = None
 
 
 @dataclass
@@ -246,20 +322,16 @@ def read_states(room: str, names: list[str]) -> dict[str, dict]:
 
 def beat() -> None:
     """调度器心跳：前端据此区分「员工在摸鱼」和「调度器根本没跑」。"""
-    with _LOCK:
-        db().execute("INSERT INTO meta(key,value) VALUES('supervisor_beat',?) "
-                     "ON CONFLICT(key) DO UPDATE SET value=excluded.value", (now_iso(),))
-        db().commit()
+    meta_set("supervisor_beat", now_iso())
 
 
 def supervisor_age() -> float | None:
     """距调度器上一次心跳的秒数；从没跳过返回 None。"""
-    with _LOCK:
-        row = db().execute("SELECT value FROM meta WHERE key='supervisor_beat'").fetchone()
-    if not row:
+    raw = meta_get("supervisor_beat")
+    if not raw:
         return None
     try:
-        t = datetime.fromisoformat(row["value"])
+        t = datetime.fromisoformat(raw)
     except (ValueError, TypeError):
         return None
     return max(0.0, (datetime.now(timezone.utc) - t).total_seconds())

@@ -1,7 +1,9 @@
-import type { Message, Role, Status, WorkFile } from '../types'
+import type { Message, ProbeResult, Role, RolePatch, Status, WorkFile } from '../types'
 
-// 开发时由 vite 代理到 FastAPI；生产可设 NHM_API_ORIGIN 指向后端地址
-const BASE = (import.meta.env.VITE_API_ORIGIN as string | undefined) ?? ''
+// 后端地址：dev 走 vite 代理（BASE 留空即可），生产单独部署前端时设 .env 的 LOVELESS_API_ORIGIN。
+// 该变量由 vite.config.ts 的 define 注入成 __API_ORIGIN__ 常量——前端不直接读 LOVELESS_*，
+// 这样只有这一个值进 bundle，其余应用配置与 ANTHROPIC_* 不会被打进静态产物。
+const BASE = (typeof __API_ORIGIN__ === 'string' ? __API_ORIGIN__ : '')
 
 async function req<T>(path: string, init?: RequestInit): Promise<T> {
   const r = await fetch(BASE + path, {
@@ -27,13 +29,18 @@ export const api = {
     }),
   status: () => req<Status & { ok: boolean }>('/api/status'),
   roles: () => req<{ ok: boolean; roles: Role[] }>('/api/roles'),
-  saveRole: (name: string, body: Partial<Role>) =>
-    req<{ ok: boolean; path: string }>(`/api/roles/${encodeURIComponent(name)}`, {
+  // body 用 RolePatch 而不是 Role：读视图里的 auth_token_set/_hint 是只读的，
+  // 原样 PUT 回去会被后端当未知键丢掉，密钥该不该改只有「传不传这个键」说了算。
+  saveRole: (name: string, body: RolePatch) =>
+    req<{ ok: boolean; name: string }>(`/api/roles/${encodeURIComponent(name)}`, {
       method: 'PUT',
       body: JSON.stringify(body),
     }),
   deleteRole: (name: string) =>
-    req<{ ok: boolean }>(`/api/roles/${encodeURIComponent(name)}`, { method: 'DELETE' }),
+    req<{ ok: boolean; name: string }>(`/api/roles/${encodeURIComponent(name)}`, { method: 'DELETE' }),
+  // 连通性测试用「表单当前值」测，不落库；name 为空或库里没这个名，后端就按 body 拼临时角色去测。
+  probeRole: (body: RolePatch & { name?: string; deep?: boolean }) =>
+    req<ProbeResult>('/api/roles/probe', { method: 'POST', body: JSON.stringify(body) }),
   wake: (name?: string, note?: string) => {
     const q = new URLSearchParams()
     if (name) q.set('name', name)

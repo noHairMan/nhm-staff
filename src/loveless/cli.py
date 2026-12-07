@@ -8,7 +8,9 @@
     uv run loveless start                  # 只跑调度器（群聊大脑）
     uv run loveless say "任务内容"          # 以老板身份往群里发一条
     uv run loveless tail                   # 打印最近群聊
-    uv run loveless roles / add            # 角色包管理
+    uv run loveless roles / add / rm       # 角色包管理（存在 SQLite 的 roles 表里）
+    uv run loveless probe dev --deep       # 连通性测试：网关/密钥/模型能不能打通
+    uv run loveless roles-import/export    # yaml 只是种子与备份格式
 
 装好依赖后也可以直接 `.venv\\Scripts\\loveless.exe <子命令>`；
 `uv run python -m loveless <子命令>` 同样有效（见 __main__.py）。
@@ -43,7 +45,7 @@ def _node_paths() -> tuple[str | None, str | None]:
     node = which("node") or which("node.exe")
     if not node:
         exe = "node.exe" if os.name == "nt" else "node"
-        # NHM_NODE_DIR 指本机 node 目录，别把开发者机器路径写进代码（.env 里配）
+        # LOVELESS_NODE_DIR 指本机 node 目录，别把开发者机器路径写进代码（.env 里配）
         for d in (config.NODE_DIR, os.path.expanduser("~/nodejs/bin"),
                   "/usr/local/bin"):
             if d and os.path.isfile(os.path.join(d, exe)):
@@ -108,6 +110,7 @@ def cli() -> None:
       uv run loveless up      一键起全部（调度器 + API + 前端）
       uv run loveless say     以老板身份发一条群消息
       uv run loveless tail    看最近群聊
+      uv run loveless roles   看库里的角色包，add/rm 改，probe 验网关
     """
 
 
@@ -250,16 +253,29 @@ def tail(lines: int) -> None:
         click.echo(f"[{m.ts[11:19]}] {m.sender}{tag}: {m.body}")
 
 
+def _cred_hint(r: roles.Role) -> str:
+    """密钥只报「配没配 + 尾 4 位」：终端会滚进日志和截图，原文不能出来。"""
+    bits = [f"{k} …{v[-4:]}" for k, v in (("token", r.auth_token), ("key", r.api_key)) if v]
+    return "已配(" + ", ".join(bits) + ")" if bits else "未配"
+
+
+def _gw_label(role: roles.Role) -> str:
+    """网关一栏的统一说法：没配就是「交给 claude 自己」，别写成应用有全局配置。"""
+    return role.base_url or "未配"
+
+
 @cli.command(context_settings=HELP_OPTION_NAMES)
 def roles_cmd() -> None:
-    """列出角色包。"""
-    rs = roles.load_all()
+    """列出角色包（库里的 roles 表）。"""
+    rs = roles.registry()
     if not rs:
-        click.echo("（还没有角色包，用 `uv run loveless add <名字> --prompt \"...\"` 建一个）")
+        click.echo("（roles 表是空的，用 `uv run loveless add <名字> --prompt \"...\"` 建一个；"
+                   "有旧的 roles/*.yaml 就先 `uv run loveless roles-import`）")
         return
     for n, r in rs.items():
         click.echo(f"- {n}: model={r.model} effort={r.effort} wake_on={r.wake_on} "
                    f"perm={r.permission_mode} auto={r.auto_start} prompt={len(r.prompt)}字")
+        click.echo(f"    网关={_gw_label(r)} 密钥={_cred_hint(r)} memory={r.memory or 'off'}")
 
 
 # `roles` 与 loveless/roles.py 同名，函数用 roles_cmd，命令名照旧。
@@ -272,6 +288,8 @@ cli.add_command(roles_cmd, "roles")
 @click.option("--prompt-file", "prompt_file", default=None,
               type=click.Path(exists=True, dir_okay=False, readable=True),
               help="从文件读系统提示词")
+@click.option("--goal", default=None, help="角色目标，拼在系统提示词后面")
+@click.option("--backstory", default=None, help="角色背景，拼在系统提示词后面")
 @click.option("--model", default=None, help="模型别名，如 Fast / Ultimate")
 @click.option("--wake", type=click.Choice(list(roles.WAKE_ONS)), default=None,
               help="唤醒规则：被 @ 才醒 / 全员发言都醒 / 永不自动醒")
@@ -279,28 +297,134 @@ cli.add_command(roles_cmd, "roles")
               default=None, help="权限模式")
 @click.option("--effort", default=None, help="思考强度，如 low / medium / high")
 @click.option("--tools", default=None, help="逗号分隔白名单，如 Read,Write,Bash")
-def add(name: str, prompt: str | None, prompt_file: str | None, model: str | None,
-        wake: str | None, perm: str | None, effort: str | None, tools: str | None) -> None:
-    """新增/修改角色包（已存在则按给的选项覆盖）。"""
+@click.option("--memory", type=click.Choice(["on", "off"]), default=None,
+              help="长期记忆：off 会清空库里的取值，不是只关掉开关")
+@click.option("--max-turns", "max_turns", type=int, default=None,
+              help=">0 时传给 --max-turns，限制单轮工具调用轮数")
+@click.option("--base-url", "base_url", default=None,
+              help="该角色专属的上游网关，起 claude 时注入 ANTHROPIC_BASE_URL；"
+                   "留空=不注入，由 claude 自己的环境/登录态决定")
+@click.option("--token", default=None,
+              help="Bearer 密钥（注入 ANTHROPIC_AUTH_TOKEN）。存进本地 SQLite（.loveless/ 已 "
+                   "gitignore，别提交库文件）；注意命令行里的它会进 shell 历史，敏感场景改用前端填")
+@click.option("--api-key", "api_key", default=None,
+              help="x-api-key 密钥（注入 ANTHROPIC_API_KEY）。同样存进本地 SQLite")
+def add(name: str, prompt: str | None, prompt_file: str | None, goal: str | None,
+        backstory: str | None, model: str | None, wake: str | None, perm: str | None,
+        effort: str | None, tools: str | None, memory: str | None,
+        max_turns: int | None, base_url: str | None, token: str | None,
+        api_key: str | None) -> None:
+    """新增/修改角色包（已存在则按给的选项覆盖，没给的选项保持原值）。"""
     body = ""
     if prompt_file:
         body = Path(prompt_file).read_text(encoding="utf-8")
     elif prompt:
         body = prompt
     r = roles.load(name) or roles.Role(name=name)
-    roles.merge_update(r, {
-        "prompt": body.strip() if body else None,
-        "model": model,
-        "effort": effort,
-        "wake_on": wake,
-        "permission_mode": perm,
-        "allowed_tools": [t.strip() for t in tools.split(",") if t.strip()] if tools else None,
-    })
+    try:
+        roles.merge_update(r, {
+            "prompt": body.strip() if body else None,
+            "goal": goal,
+            "backstory": backstory,
+            "model": model,
+            "effort": effort,
+            "wake_on": wake,
+            "permission_mode": perm,
+            "allowed_tools": [t.strip() for t in tools.split(",") if t.strip()] if tools else None,
+            "memory": None if memory is None else ("on" if memory == "on" else ""),
+            "max_turns": max_turns,
+            "base_url": base_url,
+            "auth_token": token,
+            "api_key": api_key,
+        })
+    except ValueError as e:            # base_url 写错格式，别甩 traceback
+        click.echo(str(e), err=True)
+        raise SystemExit(2)
     if not r.prompt:
         click.echo("必须给 --prompt 或 --prompt-file（首次创建角色需要系统提示词）", err=True)
         raise SystemExit(2)
-    p = roles.save(r)
-    click.echo(f"已保存角色 {name} → {p}")
+    saved = roles.save(r)
+    click.echo(f"已保存角色 {saved}（roles 表）")
+    if roles.has_credentials(r):
+        click.echo(f"  网关={_gw_label(r)}，验证一下：uv run loveless probe {saved}")
+
+
+@cli.command(context_settings=HELP_OPTION_NAMES)
+@click.argument("name")
+@click.option("--yes", "-y", is_flag=True, help="不询问直接删")
+def rm(name: str, yes: bool) -> None:
+    """删除角色（从 roles 表删，不动群聊历史）。"""
+    if not yes and not click.confirm(f"删除角色 {name}？", default=False):
+        click.echo("已取消。")
+        return
+    if not roles.delete(name):
+        click.echo(f"roles 表里没有 {name}", err=True)
+        raise SystemExit(2)
+    bus.post(config.ROOM, config.SYSTEM_SENDER, f"角色已移除：{name}", "sys", {"role": name})
+    click.echo(f"已删除 {name}")
+
+
+@cli.command(context_settings=HELP_OPTION_NAMES)
+@click.argument("name", required=False, default=None)
+@click.option("--base-url", "base_url", default=None, help="不读库，直接测这个网关")
+@click.option("--token", default=None, help="Bearer 密钥（配合 --base-url 测未落库的配置）")
+@click.option("--api-key", "api_key", default=None, help="x-api-key 密钥")
+@click.option("--model", default=None, help="模型别名")
+@click.option("--deep", is_flag=True, help="起一次真的 claude -p，连 CLI 模型别名一起验")
+def probe(name: str | None, base_url: str | None, token: str | None, api_key: str | None,
+          model: str | None, deep: bool) -> None:
+    """连通性测试：`probe dev` 测已存角色，或 `probe --base-url ... --token ...` 测没存起来的配置。
+
+    只发一个 max_tokens=1 的 ping（--deep 才起 claude），绝不落库、不占轮次、不进群聊。
+    """
+    from . import probe as probe_mod
+
+    saved = roles.load(name) if name else None
+    if name and saved is None:
+        click.echo(f"· roles 表里没有 {name}，按命令行给的配置临时测一次", err=True)
+    r = saved or roles.Role(name=name or "候选", prompt="连通性测试占位")
+    try:
+        roles.merge_update(r, {"base_url": base_url, "auth_token": token,
+                               "api_key": api_key, "model": model})
+    except ValueError as e:
+        click.echo(str(e), err=True)
+        raise SystemExit(2)
+
+    try:
+        res = probe_mod.probe(r, deep=deep)
+    except Exception as e:             # 探针没兜住的异常：给一行结论就行，别甩 traceback
+        click.echo(f"✗ [http] 探针没能跑起来：{type(e).__name__} {e}", err=True)
+        raise SystemExit(1) from None
+    mark = "✓" if res["ok"] else "✗"
+    # 测的是哪套配置直接取探针给的摘要：应用不去翻进程环境的 ANTHROPIC_*（那是 CLI 的配置）
+    shown = (res.get("probed") or {}).get("base_url", "")
+    click.echo(f"{mark} [{res['stage']}] {res['detail']}  "
+               f"({res['latency_ms']}ms, status={res['status']}, "
+               f"网关={shown or '未配'}, model={r.model})")
+    if not res["ok"]:
+        raise SystemExit(1)
+
+
+@cli.command("roles-import", context_settings=HELP_OPTION_NAMES)
+@click.argument("src", required=False, default=None,
+                type=click.Path(exists=True, file_okay=False, dir_okay=True))
+@click.option("--overwrite", is_flag=True,
+              help="同名角色用文件覆盖库里的（默认跳过）。导出的 yaml 不含密钥，"
+                   "所以覆盖时库里已有的 auth_token / api_key 会被保留下来")
+def roles_import(src: str | None, overwrite: bool) -> None:
+    """把 roles/*.yaml 导进库。yaml 现在只是种子与导出格式，库里才是事实源。"""
+    n = roles.import_yaml_dir(src, overwrite=overwrite)
+    click.echo(f"导入 {n} 个角色 → roles 表"
+               + ("" if n else "（目录里没有可导入的 yaml，或同名都已存在）"))
+
+
+@cli.command("roles-export", context_settings=HELP_OPTION_NAMES)
+@click.argument("dst", required=False, default=None,
+                type=click.Path(file_okay=False, dir_okay=True))
+def roles_export(dst: str | None) -> None:
+    """把库里的角色导成 yaml（备份/看 diff）。导出的文件**不含密钥**，密钥只留在库里。"""
+    n = roles.export_yaml_dir(dst)
+    click.echo(f"导出 {n} 个角色 → {dst or config.ROLES_DIR}（不含 auth_token / api_key）")
 
 
 @cli.command(context_settings=HELP_OPTION_NAMES)
