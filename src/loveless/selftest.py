@@ -626,6 +626,37 @@ def _wipe_llm() -> None:
         s.execute(sa_delete(models.SystemLLMRow))
 
 
+def t_settings_api_three_state_and_400() -> None:
+    """PUT /api/settings/llm 的接口契约（TestClient 直打）：三态、400 中文、密钥永不外泄。
+
+    重点咬 apply_patch 必须呆在 400 的 try 里：它自己会清洗 base_url，
+    挪到 try 外非法地址就从 400 变 500（冒烟抓到过一次）。
+    """
+    _wipe_llm()
+    from fastapi.testclient import TestClient
+
+    from . import api as api_mod
+    client = TestClient(api_mod.create_app())
+    r = client.put("/api/settings/llm", json={"base_url": "gw.example.com"})
+    assert r.status_code == 400 and "http" in r.json()["detail"], r.text
+    r = client.put("/api/settings/llm", json={"model": "SYS-M9", "effort": "xhigh",
+                                              "base_url": "https://sysgw.test/", "auth_token": FAKE_TOKEN})
+    assert r.status_code == 200, r.text
+    d = r.json()
+    assert (d["model"], d["effort"]) == ("SYS-M9", "xhigh"), d
+    assert d["auth_token_set"] is True and d["auth_token_hint"] == FAKE_TOKEN[-4:], d
+    assert "auth_token" not in d and FAKE_TOKEN not in r.text, "响应泄了密钥原文"
+    r = client.put("/api/settings/llm", json={"effort": "low"})        # 不传 = 保持
+    d = r.json()
+    assert (d["model"], d["effort"]) == ("SYS-M9", "low"), d
+    assert d["auth_token_set"] is True, "没传的密钥键要保持"
+    r = client.put("/api/settings/llm", json={"auth_token": ""})       # 空串 = 清空
+    assert r.json()["auth_token_set"] is False, "空串要清空"
+    blob = "".join(m.body for m in bus.history(config.ROOM, limit=20))
+    assert FAKE_TOKEN not in blob, "群播报泄了密钥"
+    _wipe_llm()
+
+
 def t_system_llm_fields_and_columns_stay_in_sync() -> None:
     """SystemLLM 的字段与 system_llm 表的列对齐：加字段漏加列当场咬人。"""
     cols = set(models.SystemLLMRow.__table__.columns.keys())

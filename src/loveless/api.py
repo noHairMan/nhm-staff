@@ -288,10 +288,11 @@ def create_app() -> FastAPI:
     @app.put("/api/settings/llm", response_model=SystemLLMPublic)
     def put_llm_settings(body: SystemLLMPatch) -> SystemLLMPublic:
         """三态写（与角色 PUT 一致）：不传 = 保持，"" = 清空，非空 = 覆盖。"""
-        llm = settings.apply_patch(settings.get(), body.model_dump())
         try:
+            # apply_patch 里会清洗 base_url：非法地址（含密钥塞进 URL userinfo）在这就抛
+            llm = settings.apply_patch(settings.get(), body.model_dump())
             settings.save(llm)
-        except ValueError as e:                      # 非法 base_url、密钥塞进了 URL
+        except ValueError as e:
             raise HTTPException(400, str(e))
         # 播报只说「配没配」，永不说配的是哪把钥匙。
         bus.post(config.ROOM, config.SYSTEM_SENDER,
@@ -305,7 +306,10 @@ def create_app() -> FastAPI:
 
         与角色探针同一套判定、脱敏与「同时候测一个」限制（busy 键是 "(系统)"）。
         """
-        llm = settings.apply_patch(settings.get(), body.model_dump())
+        try:
+            llm = settings.apply_patch(settings.get(), body.model_dump())   # base_url 在这清洗
+        except ValueError as e:
+            raise HTTPException(400, str(e))
         cand = roles.Role(name="(系统)", prompt="连通性测试占位")
         cand = settings.resolved_role(cand.model_copy(update=llm.model_dump()))
         with _PROBE_LOCK:
