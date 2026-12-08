@@ -31,7 +31,8 @@ from sqlalchemy.orm import Session
 
 from . import bus, config, db, models
 from .models import MetaRow, RoleRow
-from .schemas import PERMISSION_MODES, SECRET_FIELDS, WAKE_ONS, Role, RolePublic
+from .schemas import (PERMISSION_MODES, SECRET_FIELDS, WAKE_ONS, DEFAULT_PERMISSION_MODE,
+                      DEFAULT_WAKE_ON, Role, RolePublic)
 
 # 字段名清单：merge_update / to_dict 都靠它过滤，别让未知键悄悄进库。
 _FIELDS = tuple(Role.model_fields)
@@ -293,6 +294,12 @@ def _block(key: str, text: str) -> list[str]:
     return [f"{key}: |"] + ["  " + ln for ln in (text or "").splitlines()]
 
 
+def _enum(v, allowed: tuple[str, ...], default: str) -> str:
+    """种子/导入路径的枚举兜底：认不得就退回默认值，别让一个手抖的文件炸掉整批导入。"""
+    s = str(v or "").strip()
+    return s if s in allowed else default
+
+
 def _as_list(v) -> list[str] | str:
     """列表字段的宽容入口：yaml 给的是列表，手写的可能是 `Read, Grep` 这种裸串。
 
@@ -322,12 +329,12 @@ def from_dict(name: str, d: dict) -> Role:
         backstory=str(d.get("backstory") or ""),
         model=str(d.get("model") or config.DEFAULT_MODEL),
         effort=str(d.get("effort") or config.DEFAULT_EFFORT),
-        permission_mode=str(d.get("permission_mode") or "acceptEdits"),
+        permission_mode=_enum(d.get("permission_mode"), PERMISSION_MODES, DEFAULT_PERMISSION_MODE),
         allowed_tools=_as_list(d.get("allowed_tools")),
         mcp_config=str(d.get("mcp_config") or ""),
         plugin_dirs=_as_list(d.get("plugin_dirs")),
         auto_start=str(d.get("auto_start", "true")).lower() not in ("false", "no", "0"),
-        wake_on=str(d.get("wake_on") or "@me"),
+        wake_on=_enum(d.get("wake_on"), WAKE_ONS, DEFAULT_WAKE_ON),
         max_turns=max_turns,
         memory=str(d.get("memory") or ""),
         base_url=base_url,
@@ -380,11 +387,26 @@ _CACHE: dict[str, Role] = {}
 _CACHE_V = -1
 
 
+def check_enums(role: Role) -> None:
+    """枚举校验的闸口。放在写库前最后一个汇合点，而不是放在某个入口。
+
+    重构时曾把这两条挪进请求模型 RolePatch——那只管住了「这次传了什么」，
+    管不住「库里已经躺着一副非法值」（yaml 种子、手工 UPDATE、老版本写坏的）。
+    那种角色被 PUT 一次（哪怕只改 prompt）就会把非法值原样播报进无鉴权群聊，
+    还会当作 --permission-mode 传给 claude。所以：入口可以宽，落库必须严。
+    """
+    if role.wake_on not in WAKE_ONS:
+        raise ValueError(f"wake_on 只能 {' / '.join(WAKE_ONS)}")
+    if role.permission_mode not in PERMISSION_MODES:
+        raise ValueError(f"permission_mode 只能 {' / '.join(PERMISSION_MODES)}")
+
+
 def _upsert(s: Session, role: Role) -> None:
     """在调用方的事务里写整行（save 与种子导入共用这一条语句）。
 
     主键 name 不参与 UPDATE SET；写完顺手推进缓存版本号，和行变更同一个事务落。
     """
+    check_enums(role)
     vals = models.role_values(role, updated=db.now_iso())
     stmt = sqlite_insert(RoleRow).values(**vals)
     s.execute(stmt.on_conflict_do_update(

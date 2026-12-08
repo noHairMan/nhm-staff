@@ -149,6 +149,19 @@ def _forge_legacy_roles_table() -> None:
         s.execute(text("INSERT INTO roles(name) VALUES('legacy')"))
 
 
+def _indexes_of(table: str) -> set[str]:
+    if table not in _tables():
+        return set()
+    return {ix["name"] for ix in sa_inspect(db.engine()).get_indexes(table)}
+
+
+def _raw_update(table: str, column: str, value: str, pk_col: str, pk_val: str) -> None:
+    """绕过映射写任意一列：用来造库里历史上可能存在的脏值（手工 UPDATE / 备份回灌）。"""
+    with db.tx() as s:
+        s.execute(text(f"UPDATE {table} SET {column} = :v WHERE {pk_col} = :k"),
+                  {"v": value, "k": pk_val})
+
+
 def _forge_column_text(table: str, column: str, value: str, name: str) -> None:
     """绕过映射直接写一个列值：模拟有人用 sqlite 命令行改了库。"""
     with db.tx() as s:
@@ -977,7 +990,6 @@ def t_probe_result_contract() -> None:
                             "timeout", "dns", "connect"), res["stage"]
 
 
-
 def t_probe_writes_nothing() -> None:
     """探针不是轮次：不写 turns / 群消息 / 队列状态，也不把没保存的候选角色落库。"""
     from . import memory, probe
@@ -1404,18 +1416,595 @@ def t_api_probe_and_workdir_shapes() -> None:
 
 
 def t_every_api_endpoint_declares_a_response_model() -> None:
-    """结构断言：接口不允许再返回裸 dict——少一个模型就在这里炸，而不是等前端渲染空白。"""
+    """逐端点硬编码期望的 response_model。
+
+    只断言「没有模型的端点为空集」是假断言：把端点退回 `-> dict`（FastAPI 仍给个泛型
+    object 模型？不会——返回 dict 的端点 response_model 是 None）它照样全绿。
+    这里直接比对期望映射：漏挂、挂错模型、挂的不是 pydantic 类，三种都算失败。
+    """
+    import pydantic
+
     from . import api as api_mod
 
+    want = {"/api/messages": schemas.MessagesResponse, "/api/say": schemas.SayResponse,
+            "/api/roles": schemas.RolesResponse, "/api/roles/{name}": schemas.RoleNameResponse,
+            "/api/roles/probe": schemas.ProbeResult, "/api/status": schemas.StatusResponse,
+            "/api/wake": schemas.WakeResponse, "/api/workdir": schemas.WorkdirResponse}
     app = api_mod.create_app()
-    untyped = {r.path for r in app.routes
-               if getattr(r, "methods", None) and r.path.startswith("/api/")
-               and r.path not in ("/api/stream", "/api/docs", "/api/openapi.json")
-               and getattr(r, "response_model", None) is None}
-    assert untyped == set(), f"这些端点没有 response_model：{sorted(untyped)}"
-    typed = {r.path for r in app.routes if getattr(r, "response_model", None) is not None}
-    assert typed == {"/api/messages", "/api/say", "/api/roles", "/api/roles/{name}",
-                     "/api/roles/probe", "/api/status", "/api/wake", "/api/workdir"}, typed
+    got = {r.path: r.response_model for r in app.routes
+           if getattr(r, "response_model", None) is not None}
+    assert got == want, {k: getattr(v, "__name__", v) for k, v in got.items()}
+    assert all(isinstance(m, type) and issubclass(m, pydantic.BaseModel) for m in got.values())
+
+
+# ------------------------------------------------------------ 库：迁移必须可重入
+
+
+def t_migration_survives_crash_between_the_two_ddls() -> None:
+    """RENAME 已落盘、CREATE 还没建就崩了：库里只剩 `_messages_old`，重开必须自己补完。
+
+    pysqlite 不把 DDL 卷进事务（BEGIN 之后 CREATE 再 ROLLBACK，表还在），所以这个形状
+    不需要断电就能出现——另一进程持写锁超时、磁盘满、Ctrl+C 都够。
+    修不好它，整个库会永久开不了（NoSuchTableError），历史消息困在临时表里没人看得见。
+    """
+    import sqlite3
+
+    f = config.DATA_DIR / "half.sqlite3"
+    if f.exists():
+        f.unlink()
+    raw = sqlite3.connect(f)
+    raw.executescript(
+        "CREATE TABLE meta(key TEXT PRIMARY KEY, value TEXT NOT NULL);"
+        "INSERT INTO meta(key,value) VALUES('schema_version','2'),('roles_seeded','1');"
+        # messages 已经不在了（改名成了临时表），新表还没建出来
+        "CREATE TABLE _messages_old(id TEXT PRIMARY KEY, room TEXT NOT NULL,"
+        " sender TEXT NOT NULL, kind TEXT NOT NULL DEFAULT 'msg', body TEXT NOT NULL,"
+        " meta TEXT NOT NULL DEFAULT '{}', ts TEXT NOT NULL);"
+        "INSERT INTO _messages_old(id,room,sender,body,meta,ts)"
+        " VALUES('q1','main','老板','幸存一','{}','t'),('q2','main','dev','幸存二','{}','t');"
+        "CREATE TABLE roles(name TEXT PRIMARY KEY, prompt TEXT NOT NULL DEFAULT '',"
+        " auth_token TEXT NOT NULL DEFAULT '', updated TEXT NOT NULL DEFAULT '');"
+        "INSERT INTO roles(name,prompt,auth_token) VALUES('dev','留着我','" + FAKE_TOKEN + "');")
+    raw.commit()
+    raw.close()
+
+    saved = config.DB_PATH
+    config.DB_PATH = f
+    db.reconnect()
+    roles.reset_process_state()
+    try:
+        with db.ro() as s:
+            got = [(r.seq, r.id, r.body) for r in
+                   s.scalars(select(models.MessageRow).order_by(models.MessageRow.seq)).all()]
+        assert got == [(1, "q1", "幸存一"), (2, "q2", "幸存二")], got
+        assert "_messages_old" not in _tables(), _tables()
+        assert roles.load("dev").auth_token == FAKE_TOKEN, "补结构时把角色动了"
+        assert bus.meta_get("roles_seeded") == "1"
+    finally:
+        config.DB_PATH = saved
+        db.reconnect()
+        roles.reset_process_state()
+
+
+def t_migration_tolerates_the_other_process_finishing_first() -> None:
+    """两个进程同时首启迁移同一个 v2 库：后到的那个必须把「表已存在 / 临时表已被删」当空操作。
+
+    这里直接把对方赢了的两种终态摆出来：新表已建好且已有行、临时表还在。
+    补搬靠 id NOT IN 幂等，删临时表用 IF EXISTS，建表用 checkfirst。
+    """
+    import sqlite3
+
+    f = config.DATA_DIR / "race.sqlite3"
+    if f.exists():
+        f.unlink()
+    raw = sqlite3.connect(f)
+    raw.executescript(
+        "CREATE TABLE meta(key TEXT PRIMARY KEY, value TEXT NOT NULL);"
+        "INSERT INTO meta(key,value) VALUES('schema_version','2');"
+        "CREATE TABLE messages(seq INTEGER PRIMARY KEY, id TEXT NOT NULL UNIQUE,"
+        " room TEXT NOT NULL, sender TEXT NOT NULL, kind TEXT NOT NULL DEFAULT 'msg',"
+        " body TEXT NOT NULL, meta TEXT NOT NULL DEFAULT '{}', ts TEXT NOT NULL);"
+        # 对方已经搬完，只有临时表没来得及删（或两边同时搬）
+        "INSERT INTO messages(seq,id,room,sender,body,meta,ts)"
+        " VALUES(1,'w1','main','老板','搬好了','{}','t');"
+        "CREATE TABLE _messages_old(id TEXT PRIMARY KEY, room TEXT NOT NULL,"
+        " sender TEXT NOT NULL, kind TEXT NOT NULL DEFAULT 'msg', body TEXT NOT NULL,"
+        " meta TEXT NOT NULL DEFAULT '{}', ts TEXT NOT NULL);"
+        "INSERT INTO _messages_old(id,room,sender,body,meta,ts)"
+        " VALUES('w1','main','老板','搬好了','{}','t'),('w2','main','dev','后来的','{}','t');")
+    raw.commit()
+    raw.close()
+
+    saved = config.DB_PATH
+    config.DB_PATH = f
+    db.reconnect()
+    roles.reset_process_state()
+    try:
+        with db.ro() as s:
+            got = [(r.seq, r.id) for r in
+                   s.scalars(select(models.MessageRow).order_by(models.MessageRow.seq)).all()]
+        assert got == [(1, "w1"), (2, "w2")], got          # 已有行不重复插，缺的那条补上
+        assert "_messages_old" not in _tables()
+        db.reconnect()
+        roles.reset_process_state()
+        assert _row_count(models.MessageRow) == 2, "再开一次不该又搬一遍"
+    finally:
+        config.DB_PATH = saved
+        db.reconnect()
+        roles.reset_process_state()
+
+
+def t_failed_migration_does_not_leave_a_broken_engine() -> None:
+    """迁移抛错时不能把引擎交出去：否则进程会带着没建好的表一直跑，且再也不重试。
+
+    形状：cursors 缺主键列 who（主键补不了，必须报错）。报错要指名道姓，
+    否则运维只看到一句「no such column」；修好之后同一个进程还得能正常开库。
+    """
+    import sqlite3
+
+    f = config.DATA_DIR / "broken.sqlite3"
+    if f.exists():
+        f.unlink()
+    raw = sqlite3.connect(f)
+    raw.executescript(
+        "CREATE TABLE meta(key TEXT PRIMARY KEY, value TEXT NOT NULL);"
+        "INSERT INTO meta(key,value) VALUES('schema_version','3');"
+        "CREATE TABLE cursors(room TEXT PRIMARY KEY);")   # 缺 who（主键）与 last_id
+    raw.commit()
+    raw.close()
+
+    saved = config.DB_PATH
+    config.DB_PATH = f
+    db.reconnect()
+    roles.reset_process_state()
+    try:
+        try:
+            db.engine()
+        except RuntimeError as e:
+            msg = str(e)
+        else:
+            raise AssertionError("补不上的列被静默跳过了，第一次写库才会炸")
+        assert "cursors.who" in msg, msg
+        assert db._engine is None, "迁移失败的引擎被留下了，进程之后会一直用这个坏引擎"
+
+        with sqlite3.connect(f) as fix:
+            fix.execute("DROP TABLE cursors")
+        db.engine()                              # 修好后同一个进程必须能重试
+        assert "cursors" in _tables(), _tables()
+        bus.set_cursor("main", "dev", "x1")
+        assert bus.get_cursor("main", "dev") == "x1"
+    finally:
+        config.DB_PATH = saved
+        db.reconnect()
+        roles.reset_process_state()
+
+
+def t_missing_indexes_are_backfilled_on_an_existing_table() -> None:
+    """老库上「表在、索引不在」也要补：create_all 只会整张表跳过。"""
+    import sqlite3
+
+    f = config.DATA_DIR / "noidx.sqlite3"
+    if f.exists():
+        f.unlink()
+    raw = sqlite3.connect(f)
+    raw.executescript(
+        "CREATE TABLE meta(key TEXT PRIMARY KEY, value TEXT NOT NULL);"
+        "INSERT INTO meta(key,value) VALUES('schema_version','3');"
+        "CREATE TABLE turns(id TEXT PRIMARY KEY, room TEXT NOT NULL, who TEXT NOT NULL,"
+        " state TEXT NOT NULL DEFAULT 'running', trigger TEXT NOT NULL DEFAULT '',"
+        " session_id TEXT NOT NULL DEFAULT '', cost_usd REAL NOT NULL DEFAULT 0,"
+        " error TEXT NOT NULL DEFAULT '', started_at TEXT NOT NULL DEFAULT '',"
+        " ended_at TEXT NOT NULL DEFAULT '');")
+    raw.commit()
+    raw.close()
+
+    saved = config.DB_PATH
+    config.DB_PATH = f
+    db.reconnect()
+    roles.reset_process_state()
+    try:
+        got = _indexes_of("turns")
+        assert {"ix_turns_state", "ix_turns_started"} <= got, got
+    finally:
+        config.DB_PATH = saved
+        db.reconnect()
+        roles.reset_process_state()
+
+
+def t_read_session_discards_and_reports_writes() -> None:
+    """只读会话里写库必须当场抛错，而不是退出时静默丢掉（旧版那种悄悄提交更坏）。"""
+    raised = False
+    try:
+        with db.ro() as s:
+            s.add(models.MetaRow(key="偷写", value="x"))
+    except RuntimeError:
+        raised = True
+    assert raised, "只读会话的写入既没报错也没拦住——这行数据就这么没了"
+    assert bus.meta_get("偷写", "") == "", "报错了还把数据落进去了，契约两头都不算"
+
+
+# ------------------------------------------------------------ 记录：读方向要宽容
+
+
+def t_dirty_stored_values_stay_readable() -> None:
+    """库里躺着没见过的值时，读路径必须降级而不是打死整个群聊。
+
+    kind / cost_usd / max_turns / meta 都没有 CHECK 约束，手工 UPDATE、从更早备份回灌
+    都能塞进来。旧版是透传的：一行脏值最多显示得奇怪，绝不能让 /api/messages 变 500、
+    让每个员工每轮的 bus.since() 抛 ValidationError。
+    """
+    m = bus.post(config.ROOM, "dev", "kind 被改脏了", "msg", {"chain": 1})
+    _raw_update("messages", "kind", "note", "id", m.id)
+    got = [x for x in bus.history(config.ROOM) if x.id == m.id]
+    assert got and got[0].kind == "note", got
+
+    other = bus.post(config.ROOM, "dev", "meta 被写成了裸标量", "msg")
+    _raw_update("messages", "meta", "5", "id", other.id)
+    back = [x for x in bus.history(config.ROOM) if x.id == other.id]
+    assert back[0].meta == {}, back[0].meta
+
+    c = _client()
+    r = c.get("/api/messages?limit=500")
+    assert r.status_code == 200, r.text
+    assert any(x["id"] == m.id and x["kind"] == "note" for x in r.json()["messages"])
+
+    tid = bus.turn_start(config.ROOM, "dev", "脏值")
+    _raw_update("turns", "cost_usd", "不是数字", "id", tid)
+    t = [x for x in bus.running_turns() if x.id == tid][0]
+    assert t.cost_usd == 0.0 and t.state == "running", t
+    assert c.get("/api/status").status_code == 200, c.get("/api/status").text
+
+    roles.save(_role(name="dev"))
+    _raw_update("roles", "max_turns", "不限", "name", "dev")
+    roles.reset_process_state()
+    assert roles.get("dev").max_turns == 0, "读不懂的整数列必须降级，否则 registry() 拖死调度循环"
+
+
+# ------------------------------------------------------------ 角色：写库闸口与往返
+
+
+def t_illegal_enums_already_in_db_are_refused_on_write() -> None:
+    """校验只放在请求模型里管不住「库里已有非法值」：只改 prompt 的 PUT 会把脏枚举
+    原样播报进无鉴权群聊，还会当作 --permission-mode 传给 claude。落库前必须再过一道。"""
+    roles.save(_role(name="dev"))
+    _raw_update("roles", "wake_on", "everybody", "name", "dev")
+    _raw_update("roles", "permission_mode", "yolo", "name", "dev")
+    roles.reset_process_state()
+    before = _row_count(models.MessageRow)
+
+    r = _client().put("/api/roles/dev", json={"prompt": "只改提示词"})
+    assert r.status_code == 400, r.text
+    assert r.json()["detail"] == "wake_on 只能 @me / * / off", r.text
+    assert _row_count(models.MessageRow) == before, "被拒的 PUT 不该往群里播一条"
+    blob = json.dumps(_client().get("/api/messages?limit=500").json(), ensure_ascii=False)
+    assert "everybody" not in blob, "非法枚举被播报进无鉴权接口了"
+
+    # 两个枚举都修成合法值之后照常能存
+    ok = _client().put("/api/roles/dev", json={"prompt": "只改提示词", "wake_on": "*",
+                                               "permission_mode": "acceptEdits"})
+    assert ok.status_code == 200, ok.text
+    assert (roles.get("dev").wake_on, roles.get("dev").permission_mode) == ("*", "acceptEdits")
+
+
+def t_from_dict_normalizes_illegal_seed_values() -> None:
+    """种子/导入路径必须宽容到底：认不得的枚举退回默认值，别让一个手抖的文件炸掉整批导入。"""
+    r = roles.from_dict("x", {"wake_on": "everybody", "permission_mode": "yolo",
+                              "auto_start": "false", "max_turns": "很多"})
+    assert (r.wake_on, r.permission_mode) == (schemas.DEFAULT_WAKE_ON, schemas.DEFAULT_PERMISSION_MODE)
+    assert r.auto_start is False and r.max_turns == 0
+    assert roles.from_dict("y", {}).auto_start is True       # 没写 = 上岗，历史语义
+    assert roles.from_dict("z", {"auto_start": "no"}).auto_start is False
+    assert roles.wakeable(_role(name="n", auto_start=False)) is False
+    assert roles.wakeable(_role(name="n", wake_on="off")) is False
+    assert roles.wakeable(_role(name="n")) is True
+    assert roles.from_dict("w", {"allowed_tools": "Read, Write"}).allowed_tools == ["Read", "Write"]
+
+
+def t_role_roundtrip_keeps_every_field() -> None:
+    """全字段哨兵往返：加字段漏改 to_role / role_values，这条会逐字指出是哪个字段。
+
+    「加字段 = 改两处」的说法只到这里才算被机制钉住——列对得上但读的时候忘了搬，
+    手写映射版会安静地把新列的值丢掉，一次 PUT 就清零。
+    """
+    kw = {name: f"哨兵-{name}" for name in ("prompt", "goal", "backstory", "mcp_config", "memory",
+                                            "effort", "base_url", "auth_token", "api_key")}
+    role = roles.Role(
+        name="full", model="Ultimate", permission_mode="bypassPermissions", wake_on="*",
+        allowed_tools=["Read", "Write"], plugin_dirs=["plugins/a", "plugins/b"],
+        auto_start=False, max_turns=42, **kw)
+    role.base_url = "https://gw.test"
+    roles.save(role)
+    roles.reset_process_state()
+    back = roles.load("full")
+    assert back is not None
+    diff = {f: (getattr(role, f), getattr(back, f)) for f in schemas.Role.model_fields
+            if getattr(role, f) != getattr(back, f)}
+    assert diff == {}, f"这些字段存进去读不回来（或串了值）：{diff}"
+    # 出接口的视图也不许丢字段
+    view = roles.public_dict(back)
+    assert set(view) - {"cursor_seen"} == set(schemas.Role.model_fields) - set(schemas.SECRET_FIELDS) | {
+        "auth_token_set", "auth_token_hint", "api_key_set", "api_key_hint"}
+
+
+def t_legacy_row_gets_read_defaults() -> None:
+    """老库被 ALTER 补出来的空列要回落成默认值：`--model ""` 直接把 claude 打懵过。"""
+    _forge_legacy_roles_table()
+    db.reconnect()
+    roles.reset_process_state()
+    old = roles.load("legacy")
+    assert (old.model, old.effort) == (config.DEFAULT_MODEL, config.DEFAULT_EFFORT), old
+    assert (old.wake_on, old.permission_mode) == (schemas.DEFAULT_WAKE_ON,
+                                                  schemas.DEFAULT_PERMISSION_MODE)
+    assert old.auto_start is True and roles.wakeable(old) is True
+    assert old.allowed_tools == [] and old.max_turns == 0
+
+
+def t_version_counter_starts_at_one_and_invalidates_the_cache() -> None:
+    """bump 的起始值不是可有可无的：从 0 起步会让「第一次写入」恰好撞上缓存的空版本号。"""
+    _drop_meta(roles._VERSION_KEY)
+    assert bus.meta_bump("brand_new_key") == 1, "计数器起点必须是 1（老库就是这个口径）"
+    assert bus.meta_bump("brand_new_key") == 2
+    roles.reset_process_state()
+    assert roles.registry() == {}
+    roles.save(_role(name="late"))
+    assert "late" in roles.registry(), "版本号推进没让缓存失效"
+    _drop_meta(roles._VERSION_KEY)
+    roles.reset_process_state()
+    roles.save(_role(name="later"))          # 版本号被删掉后重新从 1 起，仍然要看见新行
+    assert "later" in roles.registry()
+
+
+def t_queries_are_scoped_to_their_room() -> None:
+    """每个带 room 参数的仓储都必须真的按房间过滤：跨房间串消息等于把两个群的上下文混喂。"""
+    bus.post(config.ROOM, "老板", "本房间", "msg", {"human": True})
+    bus.post("other", "老板", "隔壁房间", "msg", {"human": True})
+    bus.set_cursor("other", "dev", bus.last_id("other"))
+    assert [m.body for m in bus.history(config.ROOM, limit=10)] == ["本房间"]
+    assert [m.body for m in bus.history("other", limit=10)] == ["隔壁房间"]
+    assert [m.body for m in bus.since(config.ROOM, None)] == ["本房间"]
+    assert bus.last_id("other") != bus.last_id(config.ROOM)
+    assert bus.cursor_seqs(config.ROOM) == {}, bus.cursor_seqs(config.ROOM)
+    assert set(bus.cursor_seqs("other")) == {"dev"}
+    assert bus.get_cursor(config.ROOM, "dev") is None
+    bus.set_member_state("other", "dev", "queued", "隔壁的触发")
+    assert set(bus.member_states(config.ROOM)) == set()
+    assert bus.member_states("other")["dev"].state == "queued"
+    assert [m.body for m in bus.since("other", None)] == ["隔壁房间"]
+
+
+def t_reap_stale_turns_writes_the_full_row() -> None:
+    """回收孤儿轮次要真的把 state / error / ended_at 都写上，光返回条数不算修好。"""
+    tid = bus.turn_start(config.ROOM, "dev", "老板发言")
+    assert bus.reap_stale_turns() == 1
+    with db.ro() as s:
+        row = s.get(models.TurnRow, tid)
+        assert row.state == "failed" and "孤儿" in row.error and row.ended_at != "", (
+            row.state, row.error, row.ended_at)
+    assert bus.running_turns() == []
+    assert bus.reap_stale_turns() == 0
+
+
+def t_api_rejects_absurd_sizes() -> None:
+    """有下界还得有上界：max_turns 进 INTEGER 列，2^63 会让 PUT 直接 500 而不是 400。"""
+    c = _client()
+    assert c.put("/api/roles/dev", json={"prompt": "x", "max_turns": 2 ** 62}).status_code == 400
+    assert c.put("/api/roles/dev", json={"prompt": "x" * 50000}).status_code == 400
+    assert c.put("/api/roles/dev", json={"prompt": "x", "auth_token": "t" * 5000}).status_code == 400
+    assert c.put("/api/roles/dev", json={"prompt": "x", "base_url": "https://" + "g" * 2000}).status_code == 400
+    assert _row_count(models.RoleRow) == 0, "被拒的请求一个都不该落库"
+
+
+def t_sse_stream_advances_without_repeating() -> None:
+    """SSE 生成器内部循环此前零覆盖：seen 不推进就会把同一条消息无限重放。"""
+    c = _client()
+    frames: list[tuple[str, str]] = []
+    with c.stream("GET", "/api/stream") as r:
+        it = r.iter_lines()
+        event = ""
+        m1 = bus.post(config.ROOM, "老板", "SSE 第一条", "msg", {"human": True})
+        m2 = bus.post(config.ROOM, "dev", "SSE 第二条", "msg", {"chain": 1})
+        for _ in range(200):
+            line = next(it, None)
+            if line is None:
+                break
+            if line.startswith("event: "):
+                event = line[len("event: "):]
+            elif line.startswith("data: "):
+                frames.append((event, line[len("data: "):]))
+            if len([f for f in frames if f[0] == "msg"]) >= 2:
+                break
+        assert frames, "一帧都没收到"
+        assert frames[0][0] == "hello", frames[0]
+        hello = json.loads(frames[0][1])
+        assert sorted(hello) == ["latest", "room"], hello
+        msgs = [json.loads(d) for e, d in frames if e == "msg"]
+        assert [x["id"] for x in msgs][:2] == [m1.id, m2.id], msgs
+        assert sorted(msgs[0]) == ["body", "id", "kind", "meta", "room", "sender", "seq", "ts"]
+
+
+def t_api_probe_keeps_type_errors_out_of_the_way() -> None:
+    """探针端点的历史契约是「结论永远 200 + 结构化体」，只有非法网关地址才回 400。"""
+    from . import probe as probe_mod
+    c = _client()
+    with _no_global_gateway(), _stub(probe_mod, "_post", _stub_post(status=401, text="{}")):
+        r = c.post("/api/roles/probe", json={"base_url": GW, "auth_token": FAKE_TOKEN})
+    assert r.status_code == 200 and r.json()["ok"] is False and r.json()["stage"] == "auth", r.text
+    bad = c.post("/api/roles/probe", json={"base_url": f"https://{FAKE_TOKEN}@gw.test"})
+    assert bad.status_code == 400, bad.text          # 网关地址非法：沿用历史 400
+    assert "auth_token" in bad.json()["detail"]
+
+
+# ------------------------------------------------------------ worker：游标契约
+
+
+@contextmanager
+def _no_throttle():
+    """关掉重试与全局节流：不关掉的话失败路径要 sleep 十几秒才测得完。
+
+    必须是「每次 with 都新建一组 _stub」——同一个 context manager 对象复用第二次就废了。
+    """
+    with _stub(config, "RETRIES", 1), _stub(config, "RETRY_BASE", 0),             _stub(config, "MIN_CALL_INTERVAL", 0):
+        yield
+
+
+def _fake_proc(payload=None, *, raw="", returncode=0, stderr=""):
+    """造一个假的 claude 子进程结果：worker 只吃 stdout/stderr/returncode 三样。"""
+    import types
+
+    out = raw if raw else (json.dumps(payload, ensure_ascii=False) if payload is not None else "")
+    return types.SimpleNamespace(stdout=out, stderr=stderr, returncode=returncode)
+
+
+def t_run_turn_advances_cursor_only_on_success() -> None:
+    """本模块最关键的一条契约：成功才推进水位，失败必须原地不动，否则消息会被永久吞掉。
+
+    worker.run_turn 之前完全没有覆盖——把推进游标那行删掉、或者失败也推进，自检都全绿。
+    """
+    from . import worker
+
+    roles.save(_role(name="dev"))
+    m1 = bus.post_human("干活", mentions=["dev"])
+    with _no_throttle():
+        ok = _fake_proc({"type": "result", "result": "收到，@qa 接手", "session_id": "sid-9",
+                         "total_cost_usd": 0.5})
+        with _stub(worker.subprocess, "run", lambda *a, **k: ok):
+            res = worker.run_turn(roles.get("dev"), config.ROOM, ["dev", "qa"], "老板发言")
+    assert res["state"] == "done" and res["reply"] == "收到，@qa 接手", res
+    assert res["mentions"] == ["qa"] and res["session_id"] == "sid-9"
+    assert bus.get_cursor(config.ROOM, "dev") == m1.id, "成功后水位没推进，下一轮会重复烧钱"
+    posted = bus.since(config.ROOM, None)[-1]
+    assert posted.sender == "dev" and posted.meta["turn_id"] and posted.meta["chain"] == 0
+    with db.ro() as s:
+        row = s.scalars(select(models.TurnRow).where(models.TurnRow.who == "dev")).all()
+    assert [r.state for r in row] == ["done"] and row[0].cost_usd == 0.5, row[0].state
+
+    # 失败（解析不出结果 + 429 字样）：水位不动、轮次落 failed、群里报 error
+    bus.set_cursor(config.ROOM, "dev", "")
+    bad = _fake_proc(raw="", returncode=1, stderr="HTTP 429 rate limit")
+    with db.tx() as s:
+        s.execute(sa_delete(models.CursorRow))
+    with _no_throttle():
+        res2 = None
+        with _stub(worker.subprocess, "run", lambda *a, **k: bad):
+            res2 = worker.run_turn(roles.get("dev"), config.ROOM, ["dev", "qa"], "老板发言")
+    assert res2["state"] == "failed" and "429" in res2["error"], res2
+    assert bus.get_cursor(config.ROOM, "dev") is None, "失败也把水位推进了，这条消息就再也读不到了"
+    assert bus.since(config.ROOM, None)[-1].kind == "error", "失败要在群里看得见"
+
+
+def t_run_turn_without_new_messages_is_free() -> None:
+    """没新未读就直接返回 idle：不建轮次、不起子进程、不烧配额。"""
+    from . import worker
+
+    roles.save(_role(name="dev"))
+    bus.post_human("干活", mentions=["dev"])
+    bus.set_cursor(config.ROOM, "dev", bus.last_id(config.ROOM))
+    calls = []
+    with _stub(worker.subprocess, "run", lambda *a, **k: calls.append(1) or _fake_proc()):
+        res = worker.run_turn(roles.get("dev"), config.ROOM, ["dev"], "老板发言")
+    assert res["state"] == "idle" and calls == [], (res, calls)
+    assert bus.running_turns() == []
+
+
+# ------------------------------------------------------------ supervisor：接力与退避
+
+
+def _drain(sup):
+    """把待跑队列掏成 [(who, chain), ...]，不动线程池。"""
+    out = []
+    while True:
+        try:
+            who, _trigger, chain = sup.pending.get_nowait()
+        except Exception:
+            return out
+        out.append((who, chain))
+
+
+def t_supervisor_wakes_mentioned_then_breaks_the_chain() -> None:
+    """两条防线此前零覆盖：员工互 @ 到上限必须熔断，且熔断只播报不再排人。"""
+    from . import supervisor
+
+    for n in ("dev", "qa"):
+        roles.save(_role(name=n))
+    sup = supervisor.Supervisor()
+    assert sup.dispatch() == 0                      # 没有比构造时更新的消息
+
+    bus.post(config.ROOM, "老板", "@dev 上", "msg", {"human": True, "mentions": ["dev"]})
+    assert sup.dispatch() == 1
+    assert _drain(sup) == [("dev", 1)], "老板点名应该只排 dev，chain 从 1 起"
+
+    # 员工发言：只有被 @ 到的 qa 醒，chain 加一层
+    bus.post(config.ROOM, "dev", "@qa 你看下", "msg", {"chain": 1, "mentions": ["qa"]})
+    sup.dispatch()
+    assert _drain(sup) == [("qa", 2)], "接力 chain 算错了"
+
+    # 到上限：熔断播报一条 sys，且不再排任何人
+    bus.post(config.ROOM, "qa", "@dev 你没说完", "msg", {"chain": config.MAX_CHAIN})
+    before = _row_count(models.MessageRow)        # qa 那句本身也是新增的一行
+    assert sup.dispatch() == 1
+    assert _drain(sup) == [], "接力到上限还在排人，就是没熔断"
+    tail = bus.since(config.ROOM, None)[-1]
+    assert tail.kind == "sys" and "上限" in tail.body, (tail.kind, tail.body)
+    assert _row_count(models.MessageRow) == before + 1
+
+    # 前面排过队的人还在 sup.queued 里，去重会吞掉新请求：换个干净的实例
+    sup = supervisor.Supervisor()
+    roles.save(_role(name="sleepy", wake_on="off"))
+    bus.post(config.ROOM, "老板", "@dev 正文也点了 @sleepy", "msg",
+             {"human": True, "mentions": ["dev"]})
+    sup.dispatch()
+    assert [w for w, _ in _drain(sup)] == ["dev"], "名单要以 meta 为准，off 的角色不能上岗"
+
+
+def t_supervisor_leader_supervises_and_retry_backoff_is_parsed() -> None:
+    """wake_on='*' 的组长要盯每一条员工发言；429 提示的等待秒数要夹在 [20, 上限] 里。"""
+    from . import supervisor
+
+    roles.save(_role(name="leader", wake_on="*"))
+    roles.save(_role(name="dev"))
+    sup = supervisor.Supervisor()
+    bus.post(config.ROOM, "dev", "干完了", "msg", {"chain": 2, "mentions": []})
+    sup.dispatch()
+    assert sorted(_drain(sup)) == [("leader", 3)], _drain(sup)
+
+    assert supervisor._parse_retry_after("上游说 retry in 137s 再来") == 137.0
+    assert supervisor._parse_retry_after("没有提示") == config.RETRY_COOLDOWN
+    assert supervisor._parse_retry_after("retry in 1s") == 20.0          # 下界：热循环更贵
+    assert supervisor._parse_retry_after("retry in 999999s") == config.RETRY_COOLDOWN_CAP
+    assert supervisor._parse_retry_after("") == config.RETRY_COOLDOWN
+
+
+# ------------------------------------------------------------ API：结构断言要真咬
+
+
+# ------------------------------------------------------------ worker：游标契约
+
+
+# ------------------------------------------------------------ supervisor：接力与退避
+
+
+# ------------------------------------------------------------ API：结构断言要真咬
+
+
+def t_api_response_models_are_exact() -> None:
+    """逐端点硬编码期望的 response_model。
+
+    上一版只断言「没有 response_model 的端点为空集」——把端点退回 `-> dict` 它照样全绿，
+    等于没测。这里直接比对期望映射：漏挂、挂错、类型不是 pydantic 模型，都算失败。
+    """
+    import pydantic
+
+    from . import api as api_mod
+
+    want = {"/api/messages": schemas.MessagesResponse, "/api/say": schemas.SayResponse,
+            "/api/roles": schemas.RolesResponse, "/api/roles/{name}": schemas.RoleNameResponse,
+            "/api/roles/probe": schemas.ProbeResult, "/api/status": schemas.StatusResponse,
+            "/api/wake": schemas.WakeResponse, "/api/workdir": schemas.WorkdirResponse}
+    app = api_mod.create_app()
+    got = {r.path: r.response_model for r in app.routes
+           if getattr(r, "response_model", None) is not None}
+    assert got == want, {k: getattr(v, "__name__", v) for k, v in got.items()}
+    assert all(isinstance(m, type) and issubclass(m, pydantic.BaseModel) for m in got.values())
 
 
 # ------------------------------------------------ 跨语言契约：types.ts ↔ schemas

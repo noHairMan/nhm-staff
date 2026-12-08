@@ -33,13 +33,24 @@ from pydantic import BaseModel, ConfigDict, Field, field_validator
 
 from . import config
 
-# 合法取值集合：api 校验、cli 选项、前端下拉都指这里（值照抄 claude CLI，别改成 snake_case）。
-PERMISSION_MODES = ("manual", "acceptEdits", "auto", "bypassPermissions")
-WAKE_ONS = ("@me", "*", "off")
+# 角色字段的默认值只写在这里一次：Role 的字段默认、models.to_role 的读时兜底、
+# roles.from_dict 的种子兜底、以及下面那两组合法取值，都引用这两个常量，
+# 不许再各抄一份字面量（历史上 model/effort/permission_mode/wake_on 的默认值抄过三份）。
+DEFAULT_PERMISSION_MODE = "acceptEdits"
+DEFAULT_WAKE_ON = "@me"
 
-# 出体的枚举。前端按字面量分支渲染（Room.vue 拿 kind 决定气泡样式），收紧前先同步 types.ts。
-MessageKind = Literal["msg", "sys", "error"]
-TurnState = Literal["running", "done", "failed", "timeout"]
+# 合法取值集合：api 校验、cli 选项、前端下拉、roles.check_enums 都指这里
+# （值照抄 claude CLI，别改成 snake_case）。
+PERMISSION_MODES = ("manual", DEFAULT_PERMISSION_MODE, "auto", "bypassPermissions")
+WAKE_ONS = (DEFAULT_WAKE_ON, "*", "off")
+
+# 出体枚举的分工，别搞反：
+#   - 值由我们自己算出来的（Member.status 是 queue_state + 水位映射出来的）→ 用 Literal，
+#     它能真拦住「新增一个状态、前端查样式表拿到 undefined 就渲染成空胶囊」；
+#   - 值直接从库里读出来的（Message.kind / Turn.state）→ 用 str。
+#     库里躺着过什么值没人保证（手工 UPDATE、从更早的备份回灌、以后新增一种 kind），
+#     一行脏值就够让 /api/messages 整页 500、SSE 首帧后断流、每个员工每轮 bus.since() 抛错。
+#     旧版是透传的，这次不在这里变严格。
 MemberStatus = Literal["working", "queued", "cooldown", "waiting", "idle", "offline"]
 
 
@@ -62,7 +73,7 @@ class Message(_Model):
     id: str
     room: str
     sender: str
-    kind: MessageKind = "msg"
+    kind: str = "msg"                  # 库里读到什么就传什么，理由见文件头那段注释
     body: str
     meta: dict[str, Any] = Field(default_factory=dict)
     ts: str = ""
@@ -78,12 +89,12 @@ class RoleBase(_Model):
     backstory: str = ""
     model: str = Field(default_factory=lambda: config.DEFAULT_MODEL)
     effort: str = Field(default_factory=lambda: config.DEFAULT_EFFORT)
-    permission_mode: str = "acceptEdits"
+    permission_mode: str = DEFAULT_PERMISSION_MODE
     allowed_tools: list[str] = Field(default_factory=list)
     mcp_config: str = ""                 # 相对仓库根
     plugin_dirs: list[str] = Field(default_factory=list)
     auto_start: bool = True
-    wake_on: str = "@me"                 # "@me" | "*"（任何新消息都醒，适合 leader）| "off"
+    wake_on: str = DEFAULT_WAKE_ON       # "@me" | "*"（任何新消息都醒，适合 leader）| "off"
     max_turns: int = 0                   # >0 传给 --max-turns，限制单轮工具调用轮数
     memory: str = ""                     # 长期记忆：字符串 "on" 才算开（别改成 bool，前端按串判）
     base_url: str = ""                   # → ANTHROPIC_BASE_URL；留空 = 不覆盖上游
@@ -122,7 +133,7 @@ class Turn(_Model):
     id: str
     room: str
     who: str
-    state: TurnState
+    state: str                         # 同上：库值透传，别让历史脏值变成 500
     trigger: str = ""
     session_id: str = ""
     cost_usd: float = 0.0
@@ -213,23 +224,24 @@ class RolePatch(BaseModel):
     同时把 enum 标进 schema，前端下拉与 /api/docs 照样受益。
     """
 
-    prompt: str | None = None
-    goal: str | None = None
-    backstory: str | None = None
-    model: str | None = None
-    effort: str | None = None
+    prompt: str | None = Field(default=None, max_length=40000)
+    goal: str | None = Field(default=None, max_length=10000)
+    backstory: str | None = Field(default=None, max_length=10000)
+    model: str | None = Field(default=None, max_length=120)
+    effort: str | None = Field(default=None, max_length=40)
     permission_mode: str | None = Field(
         default=None, json_schema_extra={"enum": list(PERMISSION_MODES)})
     wake_on: str | None = Field(default=None, json_schema_extra={"enum": list(WAKE_ONS)})
     allowed_tools: list[str] | None = None
-    mcp_config: str | None = None
-    plugin_dirs: list[str] | None = None
+    mcp_config: str | None = Field(default=None, max_length=500)
+    plugin_dirs: list[str] | None = Field(default=None, max_length=64)
     auto_start: bool | None = None
-    max_turns: int | None = Field(default=None, ge=0, description="0 = 不限；负数无意义，直接拒")
-    memory: str | None = None
-    base_url: str | None = None
-    auth_token: str | None = None
-    api_key: str | None = None
+    # 0 = 不限。必须有上界：这列最终进 INTEGER，负数没意义，2^63 直接把 PUT 打成 500。
+    max_turns: int | None = Field(default=None, ge=0, le=10000)
+    memory: str | None = Field(default=None, max_length=40)
+    base_url: str | None = Field(default=None, max_length=500)
+    auth_token: str | None = Field(default=None, max_length=400)
+    api_key: str | None = Field(default=None, max_length=400)
 
     @field_validator("permission_mode")
     @classmethod

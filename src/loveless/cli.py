@@ -343,7 +343,11 @@ def add(name: str, prompt: str | None, prompt_file: str | None, goal: str | None
     if not r.prompt:
         click.echo("必须给 --prompt 或 --prompt-file（首次创建角色需要系统提示词）", err=True)
         raise SystemExit(2)
-    saved = roles.save(r)
+    try:
+        saved = roles.save(r)
+    except ValueError as e:            # 落库闸口（枚举、网关格式）：同样是中文一句，别甩 traceback
+        click.echo(str(e), err=True)
+        raise SystemExit(2)
     click.echo(f"已保存角色 {saved}（roles 表）")
     if roles.has_credentials(r):
         click.echo(f"  网关={_gw_label(r)}，验证一下：uv run loveless probe {saved}")

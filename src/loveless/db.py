@@ -73,13 +73,25 @@ def _make_engine(path: Path) -> Engine:
 
 
 def engine() -> Engine:
-    """取引擎；第一次取时建库、迁移，并把 schema_version 记进 meta。"""
+    """取引擎；第一次取时建库、迁移，并把 schema_version 记进 meta。
+
+    发布时机很讲究：**迁移成功后**才把 _engine 交出去。先赋值再迁移的话，
+    迁移中途撞一次锁（另一进程正持写锁）就会留下一个指向未迁移结构的引擎，
+    整个进程之后每次读库都在错误结构上跑，而且再也不会重试迁移。
+    """
     global _engine
     with _LOCK:
-        if _engine is None:
-            config.ensure_dirs()
-            _engine = _make_engine(Path(config.DB_PATH))
-            migrate(_engine)
+        if _engine is not None:
+            return _engine
+        config.ensure_dirs()
+        eng = _make_engine(Path(config.DB_PATH))
+        try:
+            migrate(eng)
+        except BaseException:
+            eng.dispose()          # 没成就收回：下一次调用还会重试迁移
+            _engine = None
+            raise
+        _engine = eng
         return _engine
 
 
@@ -128,6 +140,9 @@ def _scope(mode: str) -> Iterator[Session]:
             yield s
             if mode == "tx":
                 s.commit()
+            elif s.new or s.dirty or s.deleted:
+                # 只读会话退出时不回滚掉就算了，还悄悄丢数据——那比报错坏得多，所以报错。
+                raise RuntimeError("只读会话里有写入（这些改动不会落库）：调用方改用 db.tx()")
         except BaseException:
             s.rollback()
             raise
@@ -177,32 +192,42 @@ def _copy_old_messages(conn: Connection) -> None:
 
 
 def _migrate_in_place(conn: Connection) -> bool:
-    """能不能把老结构原地搬到当前版本。返回 False = 搬不动，调用方去清开发数据。
+    """能不能把老结构原地搬到当前版本。返回 False = 搬不动，调用方去清运行数据。
 
     v3 唯一的结构改动是 messages 的主键：旧表 `id TEXT PRIMARY KEY`，rowid 是隐式的；
     新表把那个 rowid 显式命名成 `seq` 当主键，ORM 才有自增主键可用。因为 rowid 的取值
     本来就等于 seq，游标水位（存的是消息 id）不用重算，历史消息一条都不用丢——所以搬表，不清库。
+
+    **每一步都得能重跑**：pysqlite 不会把 DDL 卷进事务（实测：BEGIN 之后 CREATE，再 ROLLBACK，
+    表还在），所以 RENAME 落盘后进程被杀，下次开库看到的就只有 `_messages_old`。
+    两个进程同时首启迁移也一样：先建出来的那个赢，后到的靠 checkfirst / IF EXISTS / 
+    id NOT IN 变成空操作，而不是报「表已存在」。
     """
     insp = inspect(conn)
-    cols_new = ({c["name"] for c in insp.get_columns("messages")}
-                if insp.has_table("messages") else set())
-    have_old = insp.has_table(_OLD_MESSAGES)
+    cols = ({c["name"] for c in insp.get_columns("messages")}
+            if insp.has_table("messages") else set())
+    old_exists = insp.has_table(_OLD_MESSAGES)
+    migrated = "seq" in cols
 
-    if not cols_new and not have_old:
-        return True                                  # 全新库，没东西要搬
-    if "seq" in cols_new:
-        if have_old:                                 # 上次崩在搬表中途：补完它
-            _copy_old_messages(conn)
-            conn.execute(text(f"DROP TABLE {_OLD_MESSAGES}"))
+    if old_exists:
+        # 上一次搬表没跑完：临时表就是那份历史，补完它，别当成脏表删掉
+        if not migrated:
+            if cols:
+                return False        # 新表没建好、老表又是一副没见过的结构：交给兜底
+            MessageRow.__table__.create(conn, checkfirst=True)
+        _copy_old_messages(conn)
+        conn.execute(text(f"DROP TABLE IF EXISTS {_OLD_MESSAGES}"))
         return True
-    if not _V2_COLUMNS <= {c["name"] for c in insp.get_columns("messages")}:
+    if migrated or not cols:
+        return True                                  # 已是当前结构 / 全新库，没东西要搬
+    if not _V2_COLUMNS <= cols:
         return False                                 # 结构对不上，别硬搬
     conn.execute(text(f"ALTER TABLE messages RENAME TO {_OLD_MESSAGES}"))
     # 老表的索引会跟着改名继续占着 ix_messages_room 这个名字，先腾出来
     conn.execute(text("DROP INDEX IF EXISTS ix_messages_room"))
-    MessageRow.__table__.create(conn)
+    MessageRow.__table__.create(conn, checkfirst=True)
     _copy_old_messages(conn)
-    conn.execute(text(f"DROP TABLE {_OLD_MESSAGES}"))
+    conn.execute(text(f"DROP TABLE IF EXISTS {_OLD_MESSAGES}"))
     return True
 
 
@@ -266,7 +291,12 @@ def _add_missing_indexes(conn: Connection) -> None:
 
 
 def migrate(eng: Engine) -> None:
-    """建表 + 原地迁移 + 补列补索引 + 记版本。全程一个事务，半途失败不留半成品结构。"""
+    """建表 + 原地迁移 + 补列补索引 + 记版本。
+
+    别指望"一个事务包住就原子"：SQLite 的 DDL 不在 pysqlite 的事务管辖里，RRENAME/CREATE
+    都是当场落盘的。所以这里的安全性来自**每一步都可重入**（见 _migrate_in_place），
+    失败就抛给 engine()，进程不会带着半个结构继续跑。
+    """
     with _LOCK:
         with eng.begin() as conn:
             if _schema_version(conn) != models.SCHEMA_VERSION:

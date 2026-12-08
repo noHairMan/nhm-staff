@@ -211,11 +211,13 @@ def create_app() -> FastAPI:
             raise HTTPException(400, "角色名只能用中英文/数字/-/_")
         try:
             r = roles.merge_update(roles.load(name) or roles.Role(name=name), body.model_dump())
-        except ValueError as e:                      # clean_base_url 拒绝非法网关
+            if not r.prompt.strip():
+                raise HTTPException(400, "prompt 不能为空")
+            roles.save(r)         # 枚举/网关地址的校验在 roles.check_enums 里，落库前最后一道闸
+        except HTTPException:
+            raise
+        except ValueError as e:                      # 非法 base_url、库里已有非法枚举
             raise HTTPException(400, str(e))
-        if not r.prompt.strip():
-            raise HTTPException(400, "prompt 不能为空")
-        roles.save(r)
         # 播报只说「配没配独立网关」，永不说配的是哪把钥匙。
         gw = "已配独立网关" if roles.has_credentials(r) else "未配独立上游"
         bus.post(config.ROOM, config.SYSTEM_SENDER,

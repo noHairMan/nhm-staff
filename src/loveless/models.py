@@ -21,7 +21,8 @@ from sqlalchemy import Boolean, Float, Index, Integer, Text, TypeDecorator, text
 from sqlalchemy.orm import DeclarativeBase, Mapped, mapped_column
 
 from . import config
-from .schemas import MemberState, Message, Role, RoleBase, Turn
+from .schemas import (SECRET_FIELDS, DEFAULT_PERMISSION_MODE, DEFAULT_WAKE_ON, MemberState,
+                      Message, Role, RoleBase, Turn)
 
 # 结构版本。对不上时先试原地迁移（搬得动的绝不删数据），搬不动才清开发数据
 # （清哪几张表写在 db._rebuild 里，roles / meta 永不在其中）。
@@ -158,7 +159,7 @@ class TurnRow(Base):
     def to_turn(self) -> Turn:
         return Turn(id=self.id, room=self.room, who=self.who, state=self.state,
                     trigger=self.trigger, session_id=self.session_id,
-                    cost_usd=float(self.cost_usd or 0.0), error=self.error,
+                    cost_usd=_float(self.cost_usd), error=self.error,
                     started_at=self.started_at, ended_at=self.ended_at)
 
 
@@ -218,26 +219,37 @@ class RoleRow(Base):
     api_key: Mapped[str] = mapped_column(Text, nullable=False, server_default=text("''"))
     updated: Mapped[str] = mapped_column(Text, nullable=False, server_default=text("''"))
 
+    # 空串要回落成默认值的列。老库被 ALTER 补出来的列全是 ''，直接拿去拼
+    # `--model ""` / `--permission-mode ""` 会把 claude 打懵（历史上真漏过 model 这一个）。
+    # 默认值本身住在 schemas，这里只引用常量，不再抄第二份字面量。
+    _EMPTY_FALLBACK = {
+        "model": lambda: config.DEFAULT_MODEL,
+        "effort": lambda: config.DEFAULT_EFFORT,
+        "permission_mode": lambda: DEFAULT_PERMISSION_MODE,
+        "wake_on": lambda: DEFAULT_WAKE_ON,
+    }
+
     def to_role(self) -> Role:
-        return Role(
-            name=self.name,
-            prompt=self.prompt or "",
-            goal=self.goal or "",
-            backstory=self.backstory or "",
-            model=self.model or config.DEFAULT_MODEL,
-            effort=self.effort or config.DEFAULT_EFFORT,
-            permission_mode=self.permission_mode or "acceptEdits",
-            allowed_tools=list(self.allowed_tools or []),
-            mcp_config=self.mcp_config or "",
-            plugin_dirs=list(self.plugin_dirs or []),
-            auto_start=bool(self.auto_start),
-            wake_on=self.wake_on or "@me",
-            max_turns=_int(self.max_turns),
-            memory=self.memory or "",
-            base_url=self.base_url or "",
-            auth_token=self.auth_token or "",
-            api_key=self.api_key or "",
-        )
+        """行 → 记录。**遍历模型字段**而不是逐列手写：加字段时漏了列会当场炸，
+        而不是像手写映射那样安静地把新列的值丢掉。
+        """
+        kw: dict = {}
+        for name in RoleBase.model_fields:
+            v = getattr(self, name)              # 列不存在 → AttributeError，好过静默丢
+            if name in self._EMPTY_FALLBACK and v in (None, ""):
+                v = self._EMPTY_FALLBACK[name]()
+            elif name == "auto_start":
+                v = bool(v)
+            elif name == "max_turns":
+                v = _int(v)
+            elif name in ("allowed_tools", "plugin_dirs"):
+                v = list(v or [])
+            elif v is None or isinstance(v, str):
+                v = v or ""
+            kw[name] = v
+        for name in SECRET_FIELDS:
+            kw[name] = getattr(self, name) or ""
+        return Role(**kw)
 
 
 def _int(v: Any) -> int:
@@ -248,10 +260,18 @@ def _int(v: Any) -> int:
         return 0
 
 
+def _float(v: Any) -> float:
+    """同一口径的浮点版：cost_usd 被手写过文本时，/api/status 不该因此 500。"""
+    try:
+        return float(v or 0.0)
+    except (TypeError, ValueError):
+        return 0.0
+
+
 def role_values(role: Role, *, updated: str) -> dict[str, Any]:
     """Role → roles 表的列值（整行 upsert 吃这个字典）。"""
     vals: dict[str, Any] = {f: getattr(role, f) for f in RoleBase.model_fields}
-    for k in ("auth_token", "api_key"):
+    for k in SECRET_FIELDS:
         vals[k] = getattr(role, k, "")
     vals["updated"] = updated
     return vals
