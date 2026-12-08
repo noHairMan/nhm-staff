@@ -25,7 +25,7 @@ from pathlib import Path
 from sqlalchemy import delete as sa_delete
 from sqlalchemy import func, inspect as sa_inspect, select, text
 
-from . import bus, config, db, models, roles, schemas
+from . import bus, config, db, models, roles, schemas, settings
 
 _TMP_ROOT = Path(".")
 
@@ -618,6 +618,131 @@ def t_runtime_env_overrides_only_filled_fields() -> None:
     assert "ANTHROPIC_API_KEY" not in plain, "没配的密钥根本不该出现在环境里"
 
 
+# ------------------------------------------------------- 系统级大模型配置
+
+
+def _wipe_llm() -> None:
+    with db.tx() as s:
+        s.execute(sa_delete(models.SystemLLMRow))
+
+
+def t_system_llm_fields_and_columns_stay_in_sync() -> None:
+    """SystemLLM 的字段与 system_llm 表的列对齐：加字段漏加列当场咬人。"""
+    cols = set(models.SystemLLMRow.__table__.columns.keys())
+    assert cols == set(schemas.SystemLLM.model_fields) | {"id", "updated"}, cols
+
+
+def t_system_llm_patch_three_state() -> None:
+    """PUT 的三态在系统级一个字不差：不传=保持，""=清空，传值=覆盖；未知键丢弃。"""
+    _wipe_llm()
+    llm = settings.SystemLLM(model="Fast", effort="medium", base_url="https://old.test",
+                             auth_token="tok-old-123456", api_key="")
+    settings.apply_patch(llm, {"model": None, "base_url": "https://new.test/",
+                               "auth_token": "", "不认识的字段": "x"})
+    assert llm.model == "Fast", llm.model                      # None 保持原值
+    assert llm.base_url == "https://new.test", llm.base_url    # 覆盖 + 顺手清洗
+    assert llm.auth_token == "", "传空串必须清空"
+    assert llm.api_key == "", "没传的键被误动了"
+    assert not hasattr(llm, "不认识的字段")
+    settings.apply_patch(llm, {"api_key": "  sk-new-999999  "})
+    assert llm.api_key == "sk-new-999999", repr(llm.api_key)
+    _wipe_llm()
+
+
+def t_system_llm_roundtrip_hides_secrets() -> None:
+    """系统级配置整行往返 + 出接口脱敏：密钥原文永不出现，只有配没配 + 尾 4 位。"""
+    _wipe_llm()
+    assert settings.get() == settings.SystemLLM(), "全新库里系统配置必须全空"
+    assert settings.has_gateway() is False
+    settings.save(settings.SystemLLM(model="Ultimate", effort="high",
+                                     base_url="https://sysgw.test/",
+                                     auth_token=FAKE_TOKEN, api_key=FAKE_KEY))
+    back = settings.get()
+    assert (back.model, back.effort) == ("Ultimate", "high"), back
+    assert back.base_url == "https://sysgw.test", back.base_url          # save 洗掉尾斜杠
+    assert (back.auth_token, back.api_key) == (FAKE_TOKEN, FAKE_KEY), back
+    view = settings.public_view().model_dump()
+    assert "auth_token" not in view and "api_key" not in view, sorted(view)
+    assert (view["auth_token_set"], view["auth_token_hint"]) == (True, FAKE_TOKEN[-4:]), view
+    assert (view["api_key_set"], view["api_key_hint"]) == (True, FAKE_KEY[-4:]), view
+    assert view["updated"], view
+    _wipe_llm()
+    assert settings.get() == settings.SystemLLM(), "清空后必须是全空记录"
+    assert settings.has_gateway() is False
+
+
+def t_role_inherits_system_llm() -> None:
+    """解析链逐格硬编码：角色 → 系统 → 兜底，三段谁补谁、谁覆盖谁。"""
+    _wipe_llm()
+    plain = _role(name="plain", model="", effort="")
+    eff = settings.effective_llm(plain)
+    assert (eff.model, eff.effort) == (config.DEFAULT_MODEL, config.DEFAULT_EFFORT), eff
+    assert (eff.base_url, eff.auth_token, eff.api_key) == ("", "", ""), eff
+
+    settings.save(settings.SystemLLM(model="SYS-MODEL-9", effort="xhigh",
+                                     base_url="https://sysgw.test", auth_token=FAKE_TOKEN))
+    eff = settings.effective_llm(plain)
+    assert (eff.model, eff.effort) == ("SYS-MODEL-9", "xhigh"), eff       # 跟随系统
+    assert (eff.base_url, eff.auth_token, eff.api_key) == \
+        ("https://sysgw.test", FAKE_TOKEN, ""), eff
+
+    own = _role(name="own", model="OWN-MODEL", effort="low",
+                base_url="https://own.test", api_key=FAKE_KEY)
+    eff = settings.effective_llm(own)
+    assert (eff.model, eff.effort) == ("OWN-MODEL", "low"), eff           # 角色覆盖
+    assert (eff.base_url, eff.auth_token, eff.api_key) == \
+        ("https://own.test", FAKE_TOKEN, FAKE_KEY), eff                   # 角色留空的补系统的
+
+    # runtime_env 吃解析后的副本：系统网关注入环境；两级都没配的密钥不许出现
+    env = roles.runtime_env(settings.resolved_role(plain), {"PATH": "/usr/bin"})
+    assert env["ANTHROPIC_BASE_URL"] == "https://sysgw.test", env
+    assert env["ANTHROPIC_AUTH_TOKEN"] == FAKE_TOKEN, env
+    assert "ANTHROPIC_API_KEY" not in env, env
+    assert env["PATH"] == "/usr/bin", "没动的键要被原样透传"
+    _wipe_llm()
+
+
+def t_worker_args_use_effective_llm() -> None:
+    """worker 拼的命令行与环境吃解析后的配置：--model 永远非空，网关按生效值注入。"""
+    _wipe_llm()
+    from . import worker
+    settings.save(settings.SystemLLM(model="SYS-MODEL-9", effort="high",
+                                     base_url="https://sysgw.test", auth_token=FAKE_TOKEN))
+    role = _role(name="dev", model="", effort="")
+    args = worker._build_args(role, settings.effective_llm(role), [], "")
+    assert args[args.index("--model") + 1] == "SYS-MODEL-9", args
+    assert args[args.index("--effort") + 1] == "high", args
+    assert "--permission-mode" not in args or \
+        args[args.index("--permission-mode") + 1] == "acceptEdits", args
+    env = roles.runtime_env(settings.resolved_role(role), {"PATH": "/usr/bin"})
+    assert env["ANTHROPIC_BASE_URL"] == "https://sysgw.test", env
+    assert env["ANTHROPIC_AUTH_TOKEN"] == FAKE_TOKEN, env
+    _wipe_llm()
+
+
+def t_probe_uses_system_gateway() -> None:
+    """角色留空网关时探针测的是系统级配置：请求打到系统网关、带上系统密钥与模型。"""
+    _wipe_llm()
+    from . import probe
+    settings.save(settings.SystemLLM(model="SYS-MODEL-9", base_url="https://sysgw.test",
+                                     auth_token=FAKE_TOKEN))
+    stub = _stub_post(status=200, text="{}")
+    with _no_global_gateway(), _stub(probe, "_post", stub):
+        res = probe.probe(_role(name="dev", model="", effort=""))
+    assert stub.calls[0]["url"] == "https://sysgw.test/v1/messages", stub.calls
+    assert stub.calls[0]["body"]["model"] == "SYS-MODEL-9", stub.calls
+    assert stub.calls[0]["headers"]["authorization"] == f"Bearer {FAKE_TOKEN}", stub.calls
+    assert res["probed"]["base_url"] == "https://sysgw.test", res["probed"]
+    assert res["probed"]["model"] == "SYS-MODEL-9", res["probed"]
+    _wipe_llm()
+    # 系统也没配 → 还是 invalid，一发请求都不许出去（不许猜地址）
+    stub2 = _stub_post(status=200, text="{}")
+    with _no_global_gateway(), _stub(probe, "_post", stub2):
+        res2 = probe.probe(_role(name="plain", model="", effort=""))
+    assert stub2.calls == [], f"探针拿不到系统配置也不许猜一个地址：{stub2.calls}"
+    assert (res2["ok"], res2["stage"]) == (False, "invalid"), res2
+
+
 # ------------------------------------------------------------- worker：提示词
 
 def t_system_prompt_injects_memory_only_when_on() -> None:
@@ -1081,6 +1206,7 @@ def t_version_mismatch_wipes_runtime_but_keeps_config() -> None:
     roles.reset_process_state()
     try:
         assert {"messages", "cursors", "turns", "queue_state"} <= _tables(), _tables()
+        assert "system_llm" in _tables(), "系统级配置表没随迁移建出来"
         assert _columns_of("messages") == {"seq", "id", "room", "sender", "kind", "body", "meta", "ts"}
         assert _row_count(models.MessageRow) == 0, "认不出来的消息结构只能重建，别硬读"
         assert bus.meta_get("roles_seeded") == "1", "meta 被重建掉了，删掉的角色会从 yaml 复活"
@@ -1339,7 +1465,9 @@ def t_every_api_endpoint_declares_a_response_model() -> None:
     want = {"/api/messages": schemas.MessagesResponse, "/api/say": schemas.SayResponse,
             "/api/roles": schemas.RolesResponse, "/api/roles/{name}": schemas.RoleNameResponse,
             "/api/roles/probe": schemas.ProbeResult, "/api/status": schemas.StatusResponse,
-            "/api/wake": schemas.WakeResponse, "/api/workdir": schemas.WorkdirResponse}
+            "/api/wake": schemas.WakeResponse, "/api/workdir": schemas.WorkdirResponse,
+            "/api/settings/llm": schemas.SystemLLMPublic,
+            "/api/settings/llm/probe": schemas.ProbeResult}
     app = api_mod.create_app()
     got = {r.path: r.response_model for r in app.routes
            if getattr(r, "response_model", None) is not None}
@@ -1543,14 +1671,18 @@ def t_role_roundtrip_keeps_every_field() -> None:
 
 
 def t_legacy_row_gets_read_defaults() -> None:
-    """老库被 ALTER 补出来的空列要回落成默认值：`--model ""` 直接把 claude 打懵过。"""
+    """老库被 ALTER 补出来的空列：permission_mode / wake_on 要回落默认值，
+    model / effort 的空串则是合法语义（= 跟随系统级配置），解析链负责保证
+    拼给 claude 的值永远非空——`--model ""` 直接把 claude 打懵过。"""
     _forge_legacy_roles_table()
     db.reconnect()
     roles.reset_process_state()
     old = roles.load("legacy")
-    assert (old.model, old.effort) == (config.DEFAULT_MODEL, config.DEFAULT_EFFORT), old
     assert (old.wake_on, old.permission_mode) == (schemas.DEFAULT_WAKE_ON,
                                                   schemas.DEFAULT_PERMISSION_MODE)
+    assert (old.model, old.effort) == ("", ""), old          # 空串不再被读时补默认
+    eff = settings.effective_llm(old)
+    assert (eff.model, eff.effort) == (config.DEFAULT_MODEL, config.DEFAULT_EFFORT), eff
     assert old.auto_start is True and roles.wakeable(old) is True
     assert old.allowed_tools == [] and old.max_turns == 0
 
@@ -1815,7 +1947,9 @@ def t_api_response_models_are_exact() -> None:
     want = {"/api/messages": schemas.MessagesResponse, "/api/say": schemas.SayResponse,
             "/api/roles": schemas.RolesResponse, "/api/roles/{name}": schemas.RoleNameResponse,
             "/api/roles/probe": schemas.ProbeResult, "/api/status": schemas.StatusResponse,
-            "/api/wake": schemas.WakeResponse, "/api/workdir": schemas.WorkdirResponse}
+            "/api/wake": schemas.WakeResponse, "/api/workdir": schemas.WorkdirResponse,
+            "/api/settings/llm": schemas.SystemLLMPublic,
+            "/api/settings/llm/probe": schemas.ProbeResult}
     app = api_mod.create_app()
     got = {r.path: r.response_model for r in app.routes
            if getattr(r, "response_model", None) is not None}
@@ -1859,7 +1993,8 @@ def t_frontend_typescript_types_match_the_backend_models() -> None:
     ts = _ts_interfaces(src.read_text(encoding="utf-8"))
     pairs = {"Message": schemas.Message, "Role": schemas.RolePublic, "RolePatch": schemas.RolePatch,
              "Turn": schemas.Turn, "Member": schemas.Member, "Status": schemas.StatusResponse,
-             "ProbeResult": schemas.ProbeResult, "WorkFile": schemas.WorkFile}
+             "ProbeResult": schemas.ProbeResult, "WorkFile": schemas.WorkFile,
+             "SystemLLM": schemas.SystemLLMPublic, "SystemLLMPatch": schemas.SystemLLMPatch}
     for name, model in pairs.items():
         assert name in ts, f"types.ts 里没有 interface {name}"
         want = set(model.model_fields) - {"ok"}       # 信封键 ok 前端只在类型里按需交叉

@@ -20,9 +20,8 @@ from typing import Any
 from sqlalchemy import Boolean, Float, Index, Integer, Text, TypeDecorator, text
 from sqlalchemy.orm import DeclarativeBase, Mapped, mapped_column
 
-from . import config
 from .schemas import (SECRET_FIELDS, DEFAULT_PERMISSION_MODE, DEFAULT_WAKE_ON, MemberState,
-                      Message, Role, RoleBase, Turn)
+                      Message, Role, RoleBase, SystemLLM, Turn)
 
 # 结构版本。对不上就直接清空重建运行数据表（清单写在 db.REBUILD_TABLES，roles / meta
 # 永不清空）。没发布过正式版本，群聊记录是开发数据——改了列就提一版，别写搬迁代码。
@@ -194,8 +193,8 @@ class RoleRow(Base):
     """roles 表：一角色一行。列名与 schemas.RoleBase 的字段名一一对应（有测试盯着）。
 
     列上的 DEFAULT 全是空串/0/1，只为让老库结构对得上；真正的默认值以 Role 为准。
-    唯一需要在「读的时候补默认」的是 model / effort：老库被 ALTER 补出的列会是 ''，
-    直接拿去拼 `--model ""` 会把 claude 打懵。
+    model / effort 的空串是**有语义的**（= 跟随系统级配置，见 settings.effective_llm），
+    不再在读时补默认——worker 拼参数用的是解析后的 effective 值，永远非空。
     """
 
     __tablename__ = "roles"
@@ -219,12 +218,11 @@ class RoleRow(Base):
     api_key: Mapped[str] = mapped_column(Text, nullable=False, server_default=text("''"))
     updated: Mapped[str] = mapped_column(Text, nullable=False, server_default=text("''"))
 
-    # 空串要回落成默认值的列。老库被 ALTER 补出来的列全是 ''，直接拿去拼
-    # `--model ""` / `--permission-mode ""` 会把 claude 打懵（历史上真漏过 model 这一个）。
-    # 默认值本身住在 schemas，这里只引用常量，不再抄第二份字面量。
+    # 空串要回落成默认值的列。老库被 ALTER 补出来的列全是 ''，permission_mode / wake_on
+    # 的空串没有语义，直接拿去拼 `--permission-mode ""` 会把 claude 打懵（历史上真漏过
+    # model 这一个）。model / effort 的空串 = 跟随系统，**不在**这里兜底——
+    # 默认值本身住在 schemas/config，这里只引用常量，不再抄第二份字面量。
     _EMPTY_FALLBACK = {
-        "model": lambda: config.DEFAULT_MODEL,
-        "effort": lambda: config.DEFAULT_EFFORT,
         "permission_mode": lambda: DEFAULT_PERMISSION_MODE,
         "wake_on": lambda: DEFAULT_WAKE_ON,
     }
@@ -258,6 +256,29 @@ def _int(v: Any) -> int:
         return int(v or 0)
     except (TypeError, ValueError):
         return 0
+
+
+class SystemLLMRow(Base):
+    """system_llm 表：系统级大模型配置，全库就一行（id=1），schemas.SystemLLM 的落点。
+
+    和 roles / meta 一样属于**配置**：REBUILD_TABLES 不含它，schema 版本对不上清空
+    运行数据表时它原样保留。列上的 DEFAULT 全是空串，只为老库 ALTER 能对上。
+    """
+
+    __tablename__ = "system_llm"
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, server_default=text("1"))
+    model: Mapped[str] = mapped_column(Text, nullable=False, server_default=text("''"))
+    effort: Mapped[str] = mapped_column(Text, nullable=False, server_default=text("''"))
+    base_url: Mapped[str] = mapped_column(Text, nullable=False, server_default=text("''"))
+    auth_token: Mapped[str] = mapped_column(Text, nullable=False, server_default=text("''"))
+    api_key: Mapped[str] = mapped_column(Text, nullable=False, server_default=text("''"))
+    updated: Mapped[str] = mapped_column(Text, nullable=False, server_default=text("''"))
+
+    def to_llm(self) -> SystemLLM:
+        return SystemLLM(model=self.model or "", effort=self.effort or "",
+                         base_url=self.base_url or "", auth_token=self.auth_token or "",
+                         api_key=self.api_key or "")
 
 
 def _float(v: Any) -> float:

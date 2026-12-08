@@ -30,11 +30,11 @@ from fastapi.exceptions import RequestValidationError
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse, StreamingResponse
 
-from . import bus, config, roles
+from . import bus, config, roles, settings
 from .schemas import (Member, MessagesResponse, ProbeRequest, ProbeResult,
                       ProbeSummary, ReadState, RoleNameResponse, RolePatch, RolesResponse,
-                      SayBody, SayResponse, SseHello, StatusResponse, WakeResponse,
-                      WorkdirResponse, WorkFile)
+                      SayBody, SayResponse, SseHello, StatusResponse,
+                      SystemLLMPatch, SystemLLMPublic, WakeResponse, WorkdirResponse, WorkFile)
 
 
 def _rel(p: Path, root: Path) -> str:
@@ -117,13 +117,17 @@ def _scrub(role: roles.Role, text: str) -> str:
 def _candidate(name: str, patch: dict) -> roles.Role:
     """探针用的候选角色：已存角色是基线，body 覆盖上去；库里没有就凭空拼一个。
 
+    拼完按系统级配置补齐留空字段——探针的契约是「测真用的时候会是什么」，
+    角色留空的 model/网关在生效时本来就会继承系统级配置。
     临时候选也给个占位 prompt：契约这么定，而且空 prompt 的角色在这套系统里没意义。
     """
     saved = roles.load(name) if name and roles.name_ok(name) else None
     if saved is not None:
-        return roles.merge_update(saved, patch)
-    patch = {**patch, "prompt": patch.get("prompt") or "连通性测试占位"}
-    return roles.merge_update(roles.Role(name=name or "候选"), patch)
+        cand = roles.merge_update(saved, patch)
+    else:
+        patch = {**patch, "prompt": patch.get("prompt") or "连通性测试占位"}
+        cand = roles.merge_update(roles.Role(name=name or "候选"), patch)
+    return settings.resolved_role(cand)
 
 
 def _probe_failed(cand: roles.Role, detail: str) -> ProbeResult:
@@ -218,10 +222,16 @@ def create_app() -> FastAPI:
             raise
         except ValueError as e:                      # 非法 base_url、库里已有非法枚举
             raise HTTPException(400, str(e))
-        # 播报只说「配没配独立网关」，永不说配的是哪把钥匙。
-        gw = "已配独立网关" if roles.has_credentials(r) else "未配独立上游"
+        # 播报只说「网关用谁的」，永不说配的是哪把钥匙。
+        if roles.has_credentials(r):
+            gw = "已配独立网关"
+        elif settings.has_gateway():
+            gw = "跟随系统网关"
+        else:
+            gw = "未配独立上游"
         bus.post(config.ROOM, config.SYSTEM_SENDER,
-                 f"角色包已更新：{r.name}（model={r.model}, wake_on={r.wake_on}, {gw}）",
+                 f"角色包已更新：{r.name}（model={settings.effective_llm(r).model}, "
+                 f"wake_on={r.wake_on}, {gw}）",
                  "sys", {"role": name})
         return RoleNameResponse(name=r.name)
 
@@ -262,6 +272,55 @@ def create_app() -> FastAPI:
         finally:
             with _PROBE_LOCK:
                 _PROBE_BUSY.discard(busy_key)
+        res["detail"] = _scrub(cand, str(res.get("detail", "")))
+        res.setdefault("probed", _summary(cand))
+        return ProbeResult.model_validate(res)
+
+    # ---- 系统级模型配置 ------------------------------------------
+    @app.get("/api/settings/llm", response_model=SystemLLMPublic)
+    def get_llm_settings() -> SystemLLMPublic:
+        """系统级大模型配置：角色留空的 model / effort / 网关字段跟随这里。
+
+        密钥同样只给 `*_set` / `*_hint`，原文永不出现（SystemLLMPublic 的结构保证）。
+        """
+        return settings.public_view()
+
+    @app.put("/api/settings/llm", response_model=SystemLLMPublic)
+    def put_llm_settings(body: SystemLLMPatch) -> SystemLLMPublic:
+        """三态写（与角色 PUT 一致）：不传 = 保持，"" = 清空，非空 = 覆盖。"""
+        llm = settings.apply_patch(settings.get(), body.model_dump())
+        try:
+            settings.save(llm)
+        except ValueError as e:                      # 非法 base_url、密钥塞进了 URL
+            raise HTTPException(400, str(e))
+        # 播报只说「配没配」，永不说配的是哪把钥匙。
+        bus.post(config.ROOM, config.SYSTEM_SENDER,
+                 f"系统级模型配置已更新：model={llm.model or '未配'}，"
+                 f"网关={'已配' if settings.has_gateway() else '未配'}", "sys")
+        return settings.public_view()
+
+    @app.post("/api/settings/llm/probe", response_model=ProbeResult)
+    def probe_llm_settings(body: SystemLLMPatch) -> ProbeResult:
+        """连通性测试系统级配置：库里已存值 + 表单当前值拼成候选去测，一个字节都不落库。
+
+        与角色探针同一套判定、脱敏与「同时候测一个」限制（busy 键是 "(系统)"）。
+        """
+        llm = settings.apply_patch(settings.get(), body.model_dump())
+        cand = roles.Role(name="(系统)", prompt="连通性测试占位")
+        cand = settings.resolved_role(cand.model_copy(update=llm.model_dump()))
+        with _PROBE_LOCK:
+            if "(系统)" in _PROBE_BUSY:
+                return _probe_failed(cand, f"已有一个测试在跑（最长 {config.PROBE_TIMEOUT:.0f}s），等它结束再点。")
+            _PROBE_BUSY.add("(系统)")
+        try:
+            from . import probe as probe_mod         # 懒加载：只有点测试按钮才需要它
+            res = probe_mod.probe(cand)
+        except Exception as e:       # 探针内部已吞掉一切异常，这里只兜"实现被改坏"这种情况
+            res = {"ok": False, "stage": "http", "status": None, "latency_ms": 0,
+                   "detail": f"探针没能跑起来：{type(e).__name__} {e}", "checked_at": bus.now_iso()}
+        finally:
+            with _PROBE_LOCK:
+                _PROBE_BUSY.discard("(系统)")
         res["detail"] = _scrub(cand, str(res.get("detail", "")))
         res.setdefault("probed", _summary(cand))
         return ProbeResult.model_validate(res)

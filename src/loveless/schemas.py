@@ -23,6 +23,11 @@
 
 `RolePublic` 与 `Role` 共用 RoleBase（15 个无密钥字段只写一遍）：加一个角色字段，
 读视图自动跟着长，密钥那两列永远进不了响应——这件事由类型结构保证，不靠记得过滤。
+
+大模型配置有两级：系统级（settings.py 存 system_llm 表）与角色级。角色留空的
+model / effort / base_url / auth_token / api_key = 跟随系统级；系统也没配时
+model/effort 回落 config.DEFAULT_*，网关三件套回落「claude 自己的配置」。
+解析链只有 settings.effective_llm 一份，别在别的模块自己拼。
 """
 
 from __future__ import annotations
@@ -87,8 +92,11 @@ class RoleBase(_Model):
     prompt: str = ""
     goal: str = ""
     backstory: str = ""
-    model: str = Field(default_factory=lambda: config.DEFAULT_MODEL)
-    effort: str = Field(default_factory=lambda: config.DEFAULT_EFFORT)
+    # 留空 = 跟随系统级配置（settings.effective_llm 解析；系统也没配才回落 config.DEFAULT_*）。
+    # 别在这里把默认值写成 config.DEFAULT_MODEL：那会把「跟随系统」顶成「写死一份旧值」，
+    # 存进库后系统级配置就再也管不到这个角色了。
+    model: str = ""
+    effort: str = ""
     permission_mode: str = DEFAULT_PERMISSION_MODE
     allowed_tools: list[str] = Field(default_factory=list)
     mcp_config: str = ""                 # 相对仓库根
@@ -125,6 +133,70 @@ class Role(RoleBase):
 
 # 密钥字段名：读接口必须脱敏，写 yaml 必须排除，全仓指这一处。
 SECRET_FIELDS = ("auth_token", "api_key")
+
+
+class SystemLLM(_Model):
+    """系统级大模型配置：所有角色的默认值（system_llm 表的单行记录）。
+
+    这是领域记录，表在 models.SystemLLMRow。字段与 RoleBase 的同名子集同义——
+    角色留空时逐字段继承这里；这里的字段再留空才是最终兜底（config.DEFAULT_* / claude 自己的配置）。
+    """
+
+    model: str = ""
+    effort: str = ""
+    base_url: str = ""
+    auth_token: str = ""
+    api_key: str = ""
+
+
+class SystemLLMPublic(_Model):
+    """系统级配置的对外视图：密钥同样只给「配没配 + 尾 4 位」，原文永不出现。"""
+
+    model: str = ""
+    effort: str = ""
+    base_url: str = ""
+    auth_token_set: bool = False
+    auth_token_hint: str = ""
+    api_key_set: bool = False
+    api_key_hint: str = ""
+    updated: str = ""
+
+    @classmethod
+    def from_llm(cls, llm: SystemLLM, *, updated: str = "") -> SystemLLMPublic:
+        d = {f: getattr(llm, f) for f in SystemLLM.model_fields}
+        for k in SECRET_FIELDS:
+            raw = str(getattr(llm, k, "") or "")
+            d[f"{k}_set"] = bool(raw)
+            d[f"{k}_hint"] = raw[-4:]
+        return cls(**d, updated=updated)
+
+
+class SystemLLMPatch(BaseModel):
+    """PUT /api/settings/llm 与 POST /api/settings/llm/probe 的请求体。
+
+    三态与 RolePatch 一致：不传 = 保持原值，传 "" = 清空（= 角色跟随此字段时改用兜底），
+    传非空 = 覆盖。密钥只存在于写方向。
+    """
+
+    model: str | None = Field(default=None, max_length=120)
+    effort: str | None = Field(default=None, max_length=40)
+    base_url: str | None = Field(default=None, max_length=500)
+    auth_token: str | None = Field(default=None, max_length=400)
+    api_key: str | None = Field(default=None, max_length=400)
+
+
+class EffectiveLLM(_Model):
+    """一个角色实际生效的大模型配置（解析链的唯一出口，worker/probe/api 都吃这个）。
+
+    五个字段保证非空可用：model/effort 空到最后会回落 config.DEFAULT_*；
+    网关三件套空到最后 = 不注入环境、由 claude 自己决定上游。
+    """
+
+    model: str = ""
+    effort: str = ""
+    base_url: str = ""
+    auth_token: str = ""
+    api_key: str = ""
 
 
 class Turn(_Model):

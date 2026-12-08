@@ -1,6 +1,8 @@
 """角色包：定义存在 SQLite 的 roles 表里，不再以 roles/*.yaml 为存储。
 
 一个角色 = 系统提示词 + 模型/权限/工具/MCP/插件 + 它自己的上游网关（base_url + 密钥）。
+大模型五个字段（model / effort / base_url / auth_token / api_key）**留空 = 跟随系统级
+配置**（settings.effective_llm 是解析的唯一出口）；本模块只管存取与角色域规则，不解析。
 本模块是这个领域的唯一事实源：名字文法、合法取值、子进程环境注入、对外脱敏视图、
 读写仓储都在这里，api / cli / worker / 前端一律复用，别再各自抄一份。
 
@@ -280,7 +282,8 @@ def remembers(role: Role | None) -> bool:
 
 
 def has_credentials(role: Role) -> bool:
-    """这个角色是不是自带上游配置。没自带就是「由 CLI 自己的环境/登录态决定」，
+    """这个角色是不是自带上游配置。没自带 = 跟随系统级配置（settings.has_gateway 判断
+    系统有没有配）；系统也没配才是「由 CLI 自己的环境/登录态决定」。
     前端与播报文案都据这句话讲，别说成"沿用应用全局配置"。
     """
     return bool(role and (role.base_url or role.auth_token or role.api_key))
@@ -327,8 +330,9 @@ def from_dict(name: str, d: dict) -> Role:
         prompt=str(d.get("prompt") or ""),
         goal=str(d.get("goal") or ""),
         backstory=str(d.get("backstory") or ""),
-        model=str(d.get("model") or config.DEFAULT_MODEL),
-        effort=str(d.get("effort") or config.DEFAULT_EFFORT),
+        # model / effort 不兜底：留空 = 跟随系统级配置，落库后由 settings.effective_llm 解析
+        model=str(d.get("model") or ""),
+        effort=str(d.get("effort") or ""),
         permission_mode=_enum(d.get("permission_mode"), PERMISSION_MODES, DEFAULT_PERMISSION_MODE),
         allowed_tools=_as_list(d.get("allowed_tools")),
         mcp_config=str(d.get("mcp_config") or ""),
@@ -349,12 +353,16 @@ def to_yaml(role: Role) -> str:
     wake = f'"{role.wake_on}"' if role.wake_on in ("*", "") else role.wake_on
     lines = [
         f"name: {role.name}",
-        f"model: {role.model}",
-        f"effort: {role.effort}",
         f"permission_mode: {role.permission_mode}",
         f"wake_on: {wake}",
         f"auto_start: {'true' if role.auto_start else 'false'}",
     ]
+    # model / effort 留空 = 跟随系统级配置：**整行省略**（parse_simple_yaml 会把裸 `model:`
+    # 当成空列表读回 "[]"），省略后 from_dict 给 ""，导出→导入往返才保得住「跟随系统」
+    if role.model:
+        lines.insert(1, f"model: {role.model}")
+    if role.effort:
+        lines.insert(2, f"effort: {role.effort}")
     if role.allowed_tools:
         lines.append("allowed_tools:")
         lines += [f"  - {t}" for t in role.allowed_tools]
@@ -467,12 +475,16 @@ def reset_process_state() -> None:
 
 
 def save(role: Role) -> str:
-    """落库（整行覆盖），返回角色名。非法名直接抛，别让脏主键进表。"""
+    """落库（整行覆盖），返回角色名。非法名直接抛，别让脏主键进表。
+
+    model / effort 不再回落默认值：空串 = 跟随系统级配置，是存进库里的合法语义
+    （生效值由 settings.effective_llm 在使用时解析，永远非空）。
+    """
     if not name_ok(role.name):
         raise ValueError(f"非法角色名：{role.name!r}")
     role.base_url = clean_base_url(role.base_url)
-    role.model = (role.model or "").strip() or config.DEFAULT_MODEL
-    role.effort = (role.effort or "").strip() or config.DEFAULT_EFFORT
+    role.model = (role.model or "").strip()
+    role.effort = (role.effort or "").strip()
     _ensure_ready()
     with db.tx() as s:
         _upsert(s, role)

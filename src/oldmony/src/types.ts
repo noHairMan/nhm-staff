@@ -70,6 +70,29 @@ export interface RolePatch {
   api_key?: string
 }
 
+// 系统级大模型配置（GET/PUT /api/settings/llm）：角色的 model / effort / base_url /
+// auth_token / api_key 留空时逐字段跟随这里。密钥同样只回「配没配 + 尾 4 位」。
+export interface SystemLLM {
+  model: string
+  effort: string
+  base_url: string
+  auth_token_set: boolean
+  auth_token_hint: string
+  api_key_set: boolean
+  api_key_hint: string
+  updated: string
+}
+
+// PUT /api/settings/llm 与 POST /api/settings/llm/probe 的请求体，三态与 RolePatch 一致：
+// 不传（undefined）= 保持原值，传 "" = 清空，传非空 = 覆盖。
+export interface SystemLLMPatch {
+  model?: string
+  effort?: string
+  base_url?: string
+  auth_token?: string
+  api_key?: string
+}
+
 // stage 取值：ok | limited | auth | model | http | tls | timeout | dns | connect | invalid | cli
 // （open union：后端加新阶段时前端不至于编译不过，渲染处按未知值兜底原样显示）
 export interface ProbeResult {

@@ -1,7 +1,7 @@
 <script setup lang="ts">
 import { computed, onMounted, ref } from 'vue'
 import { api } from '../api/client'
-import type { ProbeResult, Role, RolePatch } from '../types'
+import type { ProbeResult, Role, RolePatch, SystemLLM, SystemLLMPatch } from '../types'
 
 // 模型/思考强度只是「常用提示」，不是枚举：角色现在可以对接自己的网关，
 // 模型名由网关侧定义，所以用 input + datalist，别把可选项写死成唯一答案。
@@ -50,8 +50,10 @@ const blank = (): Form => ({
   prompt: '',
   goal: '',
   backstory: '',
-  model: 'Fast',
-  effort: 'medium',
+  // model / effort 留空 = 跟随系统级配置（系统默认卡片里配），别在前端写死 'Fast'：
+  // 那会把「跟随系统」顶成一份写死的旧值，系统默认就再也管不到这个角色。
+  model: '',
+  effort: '',
   permission_mode: 'acceptEdits',
   wake_on: '@me',
   auto_start: true,
@@ -101,6 +103,117 @@ async function load() {
   }
 }
 
+// ---------------------------------------------------------------- 系统级模型配置
+// 角色的 model / effort / base_url / 密钥留空 = 跟随这里的值；角色自己填了就用角色自己的。
+
+const sys = ref<SystemLLM | null>(null)
+const sysOpen = ref(false)
+const sysSaving = ref(false)
+const sysProbing = ref(false)
+const sysProbe = ref<ProbeResult | null>(null)
+// 编辑态只带可写字段；密钥是只写不读的草稿，初值只能是空。
+const sysForm = ref({ model: '', effort: '', base_url: '', auth_token: '', api_key: '' })
+// 密钥三态：草稿空 + 没点清除 => body 里不带这个键（保持原值）；点了清除 => 传 ""；敲了字 => 传新值。
+const sysCleared = ref({ token: false, key: false })
+
+const sysHasGateway = computed(() =>
+  !!(sys.value && (sys.value.base_url || sys.value.auth_token_set || sys.value.api_key_set)))
+
+const sysBaseUrlBad = computed(() => {
+  const u = sysForm.value.base_url.trim()
+  return !!u && !/^https?:\/\/\S{2,}$/i.test(u)
+})
+
+async function loadSys() {
+  try {
+    sys.value = await api.llmSettings()
+  } catch (e) {
+    toast.value = `系统默认读取失败：${(e as Error).message}`
+  }
+}
+
+function openSys() {
+  sysOpen.value = true
+  sysProbe.value = null
+  sysCleared.value = { token: false, key: false }
+  const s = sys.value
+  sysForm.value = {
+    model: s?.model || '',
+    effort: s?.effort || '',
+    base_url: s?.base_url || '',
+    auth_token: '',
+    api_key: '',
+  }
+}
+
+// PUT 和探针共用这一份 body：探针测的就是「这么保存下去会是什么结果」。
+function sysBody(): SystemLLMPatch {
+  const f = sysForm.value
+  const body: SystemLLMPatch = {
+    model: f.model.trim(),
+    effort: f.effort.trim(),
+    base_url: f.base_url.trim(),
+  }
+  const token = f.auth_token.trim()
+  if (token) body.auth_token = token
+  else if (sysCleared.value.token) body.auth_token = ''
+  const key = f.api_key.trim()
+  if (key) body.api_key = key
+  else if (sysCleared.value.key) body.api_key = ''
+  return body
+}
+
+async function saveSys() {
+  if (sysBaseUrlBad.value) return
+  sysSaving.value = true
+  try {
+    sys.value = await api.saveLLMSettings(sysBody())
+    toast.value = '系统默认已保存：留空模型字段的角色立刻跟随新值'
+    sysProbe.value = null
+  } catch (e) {
+    toast.value = `保存失败：${(e as Error).message}`
+    bad.value = true
+  } finally {
+    sysSaving.value = false
+  }
+}
+
+async function probeSys() {
+  if (sysProbing.value || sysBaseUrlBad.value) return
+  sysProbing.value = true
+  sysProbe.value = null
+  try {
+    sysProbe.value = await api.probeLLMSettings(sysBody())
+  } catch (e) {
+    sysProbe.value = failProbe((e as Error).message)
+  } finally {
+    sysProbing.value = false
+  }
+}
+
+const sysProbeCls = computed(() => {
+  const p = sysProbe.value
+  if (!p) return ''
+  if (p.stage === 'limited') return 'warn'
+  return p.ok ? 'good' : 'bad'
+})
+
+const sysProbeLabel = computed(() => {
+  const p = sysProbe.value
+  if (!p) return ''
+  return STAGE_TEXT[p.stage] || (p.ok ? `通（${p.stage}）` : `不通（${p.stage}）`)
+})
+
+function clearSys(which: 'token' | 'key') {
+  if (which === 'token') {
+    sysCleared.value.token = !sysCleared.value.token
+    if (sysCleared.value.token) sysForm.value.auth_token = ''
+  } else {
+    sysCleared.value.key = !sysCleared.value.key
+    if (sysCleared.value.key) sysForm.value.api_key = ''
+  }
+}
+
 function startEdit(form: Form) {
   editing.value = form
   tokenCleared.value = false
@@ -126,9 +239,9 @@ function create() {
 }
 
 function secretHint(set: boolean, hint: string) {
-  // 留空的语义只讲用户关心的结果：这一项不单独设，用 claude 自己已有的配置。
-  // 别在界面上讲环境变量命名空间之类的实现细节，页面上没人要读。
-  return set ? `已配置 ····${hint}（留空保持不变）` : '留空 = 用 claude 已有的配置'
+  // 留空的语义只讲用户关心的结果：这一项不单独设，跟随系统级配置（系统也没配才轮到
+  // claude 自己已有的配置）。别在界面上讲环境变量命名空间之类的实现细节。
+  return set ? `已配置 ····${hint}（留空保持不变）` : '留空 = 跟随系统默认'
 }
 
 function clearSecret(which: 'token' | 'key') {
@@ -151,8 +264,7 @@ function formBody(): RolePatch {
     prompt: r.prompt,
     goal: r.goal.trim(),
     backstory: r.backstory,
-    // 清空了就传 ""，让后端的 roles.save 去补 LOVELESS_DEFAULT_MODEL/EFFORT——
-    // 在前端写死 'Fast' 会把部署方改过的默认值顶掉。
+    // model / effort 传 "" = 清空，角色改为跟随系统级配置（后端不再兜底成默认值）。
     model: r.model.trim(),
     effort: r.effort.trim(),
     permission_mode: r.permission_mode,
@@ -200,8 +312,8 @@ function failProbe(msg: string): ProbeResult {
     detail: `测试请求没发出去：${msg}`,
     checked_at: new Date().toISOString(),
     probed: {
-      name: r?.name.trim() || '', model: r?.model.trim() || '',
-      base_url: (r?.base_url || '').trim(), has_auth: hasOwnKey.value,
+      name: r?.name.trim() || '', model: r?.model.trim() || sys.value?.model || '',
+      base_url: (r?.base_url || '').trim(), has_auth: hasOwnKey.value || sysHasGateway.value,
     },
   }
 }
@@ -271,6 +383,7 @@ function gwChip(r: Role) {
 
 onMounted(() => {
   load()
+  loadSys()
   setTimeout(() => (toast.value = ''), 4000)
 })
 </script>
@@ -283,6 +396,79 @@ onMounted(() => {
         <code>roles/*.yaml</code>，yaml 只剩首次建库的种子和导出格式）。
         保存后调度器下一次扫描即生效，不用重启。<code>wake_on=*</code> 的角色是组长，任何发言都会叫他。
       </p>
+      <div class="card syscard">
+        <h4>系统级模型配置
+          <span class="spacer" />
+          <button class="btn sec" @click="sysOpen ? (sysOpen = false) : openSys()">
+            {{ sysOpen ? '收起' : '编辑' }}</button>
+        </h4>
+        <div class="row">
+          <span class="chip">{{ sys?.model || '未配模型' }}</span>
+          <span class="chip">{{ sys?.effort || '未配强度' }}</span>
+          <span class="chip" :class="{ gw: sysHasGateway }">
+            {{ sysHasGateway ? '已配系统网关' : '未配系统网关' }}</span>
+          <span v-if="sys?.updated" class="chip dim">更新于 {{ fmtTime(sys.updated) }}</span>
+        </div>
+        <p class="note">所有员工的大模型默认值：角色表单里留空的模型 / 思考强度 / 网关字段跟随这里；
+          角色自己填了就用角色自己的。</p>
+        <template v-if="sysOpen">
+          <div class="two">
+            <div class="field">
+              <label>默认模型</label>
+              <input v-model="sysForm.model" list="model-presets" placeholder="Fast / claude-sonnet-4-5" />
+            </div>
+            <div class="field">
+              <label>默认思考强度</label>
+              <input v-model="sysForm.effort" list="effort-presets" placeholder="medium" />
+            </div>
+          </div>
+          <div class="field">
+            <label>Base URL</label>
+            <input v-model="sysForm.base_url" placeholder="https://gateway:4443" autocomplete="off" />
+            <p v-if="sysBaseUrlBad" class="warn">要用 http:// 或 https:// 开头，不能有空格，
+              也不要把密钥写进网址（https://密钥@网关 这种一律拒收）。</p>
+          </div>
+          <div class="field">
+            <div class="lb">
+              <label>Auth Token（Bearer）</label>
+              <button v-if="sys?.auth_token_set || sysCleared.token" class="btn sec mini"
+                      @click="clearSys('token')">{{ sysCleared.token ? '撤销清除' : '清除' }}</button>
+            </div>
+            <input type="password" v-model="sysForm.auth_token" autocomplete="new-password"
+                   @input="sysCleared.token = false"
+                   :placeholder="secretHint(!!sys?.auth_token_set, sys?.auth_token_hint || '')" />
+            <p v-if="sysCleared.token" class="warn">保存后系统不再自带 Bearer，
+              跟随它的角色改用 claude 已有的配置。</p>
+          </div>
+          <div class="field">
+            <div class="lb">
+              <label>API Key（x-api-key）</label>
+              <button v-if="sys?.api_key_set || sysCleared.key" class="btn sec mini"
+                      @click="clearSys('key')">{{ sysCleared.key ? '撤销清除' : '清除' }}</button>
+            </div>
+            <input type="password" v-model="sysForm.api_key" autocomplete="new-password"
+                   @input="sysCleared.key = false"
+                   :placeholder="secretHint(!!sys?.api_key_set, sys?.api_key_hint || '')" />
+            <p v-if="sysCleared.key" class="warn">保存后系统不再自带 x-api-key，
+              跟随它的角色改用 claude 已有的配置。</p>
+          </div>
+          <div class="tools">
+            <button class="btn" :disabled="sysSaving || sysBaseUrlBad" @click="saveSys">
+              {{ sysSaving ? '保存中…' : '保存系统默认' }}</button>
+            <button class="btn sec" :disabled="sysProbing || sysBaseUrlBad" @click="probeSys">
+              {{ sysProbing ? '测试中…' : '测试连通性' }}</button>
+            <span v-if="sysProbe" class="note">
+              {{ fmtTime(sysProbe.checked_at) }} · {{ sysProbe.probed.base_url || '未配网关' }}</span>
+          </div>
+          <div v-if="sysProbe" class="probe" :class="sysProbeCls">
+            <div class="prow"><b>{{ sysProbeLabel }}</b><span class="pr">{{ sysProbe.latency_ms }} ms</span></div>
+            <div class="pdet">{{ sysProbe.detail }}</div>
+            <div class="pmeta">stage={{ sysProbe.stage }}<template v-if="sysProbe.status !== null">
+              · HTTP {{ sysProbe.status }}</template> · 模型 {{ sysProbe.probed.model || '—' }}
+              · 密钥 {{ sysProbe.probed.has_auth ? '已带上' : '未带' }}</div>
+          </div>
+        </template>
+      </div>
       <div class="grid">
         <div v-for="r in roles" :key="r.name" class="card">
           <h4>
@@ -294,7 +480,7 @@ onMounted(() => {
             <button class="btn sec" @click="open(r)">编辑</button>
             <button class="btn danger" @click="del(r)">删除</button>
           </h4>
-          <div class="row"><span class="chip">{{ r.model }}</span><span class="chip">{{ r.effort }}</span>
+          <div class="row"><span class="chip">{{ r.model || '跟随系统' }}</span><span class="chip">{{ r.effort || '跟随系统' }}</span>
             <span class="chip">{{ r.permission_mode }}</span>
             <span class="chip">{{ r.allowed_tools.length }} 工具</span>
             <span class="chip" :class="{ gw: !!r.base_url || !!r.auth_token_set || !!r.api_key_set }">
@@ -316,12 +502,14 @@ onMounted(() => {
       <div class="two">
         <div class="field">
           <label>模型（可自填网关侧的名字）</label>
-          <input v-model="editing.model" list="model-presets" placeholder="Fast / claude-sonnet-4-5" />
+          <input v-model="editing.model" list="model-presets"
+                 :placeholder="sys?.model ? `留空跟随系统（当前 ${sys.model}）` : '留空跟随系统'" />
           <datalist id="model-presets"><option v-for="m in MODEL_PRESETS" :key="m" :value="m" /></datalist>
         </div>
         <div class="field">
           <label>思考强度（可自定义）</label>
-          <input v-model="editing.effort" list="effort-presets" placeholder="medium" />
+          <input v-model="editing.effort" list="effort-presets"
+                 :placeholder="sys?.effort ? `留空跟随系统（当前 ${sys.effort}）` : '留空跟随系统'" />
           <datalist id="effort-presets"><option v-for="m in EFFORT_PRESETS" :key="m" :value="m" /></datalist>
         </div>
       </div>
@@ -365,7 +553,8 @@ onMounted(() => {
       </div>
 
       <h3>上游网关</h3>
-      <p class="note">填了就只影响这一个角色；留空则用 <code>claude</code> 自己已有的配置。</p>
+      <p class="note">填了就只影响这一个角色；留空则跟随系统级配置
+        （上面的「系统级模型配置」卡片；系统也没配时用 <code>claude</code> 自己已有的配置）。</p>
       <div class="field">
         <label>Base URL<span v-if="!editing.base_url.trim()" class="dim">（未配置）</span></label>
         <input v-model="editing.base_url" placeholder="https://gateway:4443" autocomplete="off" />
@@ -381,7 +570,8 @@ onMounted(() => {
         <input type="password" v-model="editing.auth_token" autocomplete="new-password"
                @input="tokenCleared = false"
                :placeholder="secretHint(editing.auth_token_set, editing.auth_token_hint)" />
-        <p v-if="tokenCleared" class="warn">保存后这个角色不再自带 Bearer，改用 claude 已有的配置。</p>
+        <p v-if="tokenCleared" class="warn">保存后这个角色不再自带 Bearer，改用系统默认
+          （系统也没配时用 claude 已有的配置）。</p>
       </div>
       <div class="field">
         <div class="lb">
@@ -392,9 +582,13 @@ onMounted(() => {
         <input type="password" v-model="editing.api_key" autocomplete="new-password"
                @input="keyCleared = false"
                :placeholder="secretHint(editing.api_key_set, editing.api_key_hint)" />
-        <p v-if="keyCleared" class="warn">保存后这个角色不再自带 x-api-key，改用 claude 已有的配置。</p>
+        <p v-if="keyCleared" class="warn">保存后这个角色不再自带 x-api-key，改用系统默认
+          （系统也没配时用 claude 已有的配置）。</p>
       </div>
-      <div v-if="!hasOwnKey" class="note">还没填这个角色的密钥，测不了：填一把密钥再试。</div>
+      <div v-if="!hasOwnKey" class="note">
+        <template v-if="sysHasGateway">这个角色没填自己的密钥：测试与运行都会用系统网关的密钥。</template>
+        <template v-else>还没填这个角色的密钥，也还没配系统网关，测不了：填一把密钥再试。</template>
+      </div>
 
       <h3>连通性测试</h3>
       <div class="tools">
@@ -445,6 +639,8 @@ onMounted(() => {
 <style scoped>
 /* 只写本组件需要的东西，颜色沿用 styles.css 里 pill / msg 已经用过的那几档。 */
 .panel { width: 430px; }
+.syscard { margin-bottom: 12px; }
+.chip.dim { color: #6f7889; background: transparent; }
 .chip.gw { color: #93c5fd; background: #141f33; }
 .goal { margin-top: 8px; font-size: 12.5px; color: var(--fg); }
 .lb { display: flex; align-items: center; gap: 8px; }

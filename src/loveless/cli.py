@@ -28,7 +28,7 @@ from shutil import which
 
 import click
 
-from . import bus, config, roles
+from . import bus, config, roles, settings
 
 HELP_OPTION_NAMES = {"help_option_names": ["-h", "--help"]}
 
@@ -260,8 +260,10 @@ def _cred_hint(r: roles.Role) -> str:
 
 
 def _gw_label(role: roles.Role) -> str:
-    """网关一栏的统一说法：没配就是「交给 claude 自己」，别写成应用有全局配置。"""
-    return role.base_url or "未配"
+    """网关一栏的统一说法：角色没配就标「跟随系统」（系统也没配才是交给 claude 自己）。"""
+    if role.base_url:
+        return role.base_url
+    return "跟随系统网关" if settings.has_gateway() else "未配"
 
 
 @cli.command(context_settings=HELP_OPTION_NAMES)
@@ -273,7 +275,9 @@ def roles_cmd() -> None:
                    "有旧的 roles/*.yaml 就先 `uv run loveless roles-import`）")
         return
     for n, r in rs.items():
-        click.echo(f"- {n}: model={r.model} effort={r.effort} wake_on={r.wake_on} "
+        eff = settings.effective_llm(r)
+        click.echo(f"- {n}: model={r.model or f'{eff.model}(系统)'} "
+                   f"effort={r.effort or f'{eff.effort}(系统)'} wake_on={r.wake_on} "
                    f"perm={r.permission_mode} auto={r.auto_start} prompt={len(r.prompt)}字")
         click.echo(f"    网关={_gw_label(r)} 密钥={_cred_hint(r)} memory={r.memory or 'off'}")
 
@@ -400,10 +404,11 @@ def probe(name: str | None, base_url: str | None, token: str | None, api_key: st
         raise SystemExit(1) from None
     mark = "✓" if res["ok"] else "✗"
     # 测的是哪套配置直接取探针给的摘要：应用不去翻进程环境的 ANTHROPIC_*（那是 CLI 的配置）
-    shown = (res.get("probed") or {}).get("base_url", "")
+    probed = res.get("probed") or {}
+    shown = probed.get("base_url", "")
     click.echo(f"{mark} [{res['stage']}] {res['detail']}  "
                f"({res['latency_ms']}ms, status={res['status']}, "
-               f"网关={shown or '未配'}, model={r.model})")
+               f"网关={shown or '未配'}, model={probed.get('model', '')})")
     if not res["ok"]:
         raise SystemExit(1)
 

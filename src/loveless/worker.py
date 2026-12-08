@@ -14,7 +14,7 @@ import subprocess
 import threading
 import time
 
-from . import bus, config, memory, roles
+from . import bus, config, memory, roles, settings
 
 _throttle = threading.Lock()
 _last_call = 0.0
@@ -88,18 +88,22 @@ def _retryable(data: dict | None, raw: str, proc: subprocess.CompletedProcess) -
     return bool(data.get("is_error")) and not data.get("result")
 
 
-def _build_args(role: roles.Role, roster: list[str], sid_saved: str) -> list[str]:
+def _build_args(role: roles.Role, llm: "settings.EffectiveLLM",
+                roster: list[str], sid_saved: str) -> list[str]:
+    """拼 claude 命令行。llm 是 settings.effective_llm 解析出的生效配置：
+    model/effort 保证非空（空串 = 跟随系统，解析已在 run_turn 入口做完）。
+    """
     args = [
         config.CLAUDE_BIN, "-p",
         "--output-format", "json",
-        "--model", role.model,
+        "--model", llm.model,
         "--permission-mode", role.permission_mode,
         "--add-dir", str(config.WORK_DIR),
     ]
     if role.max_turns > 0:
         args += ["--max-turns", str(role.max_turns)]
-    if role.effort:
-        args += ["--effort", role.effort]
+    if llm.effort:
+        args += ["--effort", llm.effort]
     if role.allowed_tools:
         args += ["--allowed-tools", ",".join(role.allowed_tools)]
     if role.mcp_config:
@@ -150,11 +154,15 @@ def run_turn(role: roles.Role, room: str, roster: list[str], trigger: str,
     prompt = build_prompt(room, new)
     session_file = config.DATA_DIR / f"session_{role.name}.txt"
     sid_saved = session_file.read_text(encoding="utf-8").strip() if session_file.is_file() else ""
-    args = _build_args(role, roster, sid_saved)
+    # 生效配置在这里解析一次（角色 → 系统 → 兜底），整轮只用这一份，别中途各拼各的
+    llm = settings.effective_llm(role)
+    args = _build_args(role, llm, roster, sid_saved)
 
     turn_id = bus.turn_start(room, role.name, trigger)
-    # 角色配了自己的网关/密钥就注入进去；没配则原样透传进程环境，由 claude 自己决定上游
-    env = roles.runtime_env(role)
+    # 网关/密钥按生效配置注入：角色自己没配就注入系统级的（若有）；两级都空则原样
+    # 透传进程环境，由 claude 自己决定上游
+    env = roles.runtime_env(role.model_copy(update={
+        "base_url": llm.base_url, "auth_token": llm.auth_token, "api_key": llm.api_key}))
 
     err = ""
     for attempt in range(1, config.RETRIES + 1):
@@ -225,7 +233,7 @@ def run_turn(role: roles.Role, room: str, roster: list[str], trigger: str,
     if reply and not noop:
         bus.post(room, role.name, reply, "msg",
                  {"turn_id": turn_id, "cost_usd": cost, "mentions": mentions,
-                  "chain": chain, "model": role.model})
+                  "chain": chain, "model": llm.model})
         # 自动提取并保存记忆
         save_memories(role, reply, turn_id)
     return {"state": "done", "reply": reply, "mentions": mentions, "cost_usd": cost,

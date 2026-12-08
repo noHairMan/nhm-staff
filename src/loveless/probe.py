@@ -8,9 +8,10 @@
 返回值固定几个键（ok / stage / status / latency_ms / detail / checked_at / probed），
 任何异常都吞掉换成结构化失败——调用方是 Web 接口，宁可回一句中文也不能抛 500。
 
-两条边界跟着 config.py 走：
-- **只测角色自己填的配置**（base_url / auth_token / api_key 字段），不回落到进程环境里的
-  ANTHROPIC_*（那组变量属于 claude CLI，不是应用配置）；没填就直接判 stage="invalid"，
+两条边界跟着 config.py / settings.py 走：
+- **测的是「真用的时候会是什么」**：候选角色留空的 model/effort/网关字段先按系统级配置
+  补齐（settings.resolved_role，应用自己的配置链），两级都空才判 stage="invalid"。
+  但**绝不**回落到进程环境里的 ANTHROPIC_*（那组变量属于 claude CLI，不是应用配置），
   不去猜一个"看起来能通"的地址。
 - **detail 里永不出现密钥原文**。脱敏统一用 roles.mask_secrets（全仓一份实现），且探针
   不跟随 3xx 重定向，否则 authorization 会被送到跳转目标。
@@ -27,7 +28,7 @@ import urllib.parse
 import urllib.request
 from dataclasses import dataclass, field
 
-from . import bus, config, roles
+from . import bus, config, roles, settings
 
 _VERSION_HEADER = "2023-06-01"
 
@@ -41,7 +42,7 @@ def _mask(text, secrets) -> str:
 
 
 def _secrets(role: roles.Role) -> list[str]:
-    """需要打码的密钥串集合：探针只会用到角色自己填的那两把，所以名单也只有它们。
+    """需要打码的密钥串集合：候选已按系统级配置补齐，名单就是生效的那两把。
 
     探针不起子进程，本机环境里的 ANTHROPIC_* 压根不会出现在这条请求的任何一处，
     不必（也不该）去读它们。
@@ -139,12 +140,12 @@ class _Ctx:
         return self.role.model or config.DEFAULT_MODEL
 
     def base(self) -> str:
-        """探针要打的网关 = 角色自己填的 base_url。
+        """探针要打的网关 = 解析后的生效地址（角色自己填的，或角色留空时系统级配置的）。
 
         刻意**不**回落到进程环境里的 ANTHROPIC_BASE_URL：那组变量是给 claude CLI 用的，
         不是应用配置，应用拿它当"全局兜底"就等于偷偷读了别人的命名空间。
-        没填就明确判 invalid：应用不去猜一个"也许能通"的地址，那样测出来的结论是假的。
-        地址在 probe() 入口就已清洗校验过，这里不再兜异常。
+        两级（角色 → 系统）都没填才判 invalid：应用不去猜一个"也许能通"的地址，
+        那样测出来的结论是假的。地址在 probe() 入口就已清洗校验过，这里不再兜异常。
         """
         return self.role.base_url
 
@@ -278,15 +279,17 @@ def probe(role) -> dict:
     """最小化探测一个角色的网关配置：一次 max_tokens=1 的 ping，仅此而已。
 
     role 可以是已落库的 Role，也可以是还没存的候选（用户刚敲进表单的那份）。
+    留空的 model/effort/网关字段在这里按系统级配置补齐——探针测的是「真用的时候
+    会是什么」，不是表单原文；补齐后才清洗、才发请求。
     """
     t0 = time.monotonic()
     r = _as_role(role) if isinstance(role, (roles.Role, dict)) else roles.Role(name="")
     secrets: list[str] = []
     try:
         r = _as_role(role)
-        # 先校验再往下走：非法地址（含 https://密钥@网关 这种）根本不该拿去拼请求，
-        # 也保证 probed 里出现的 base_url 一定是清洗过的
+        # 先清洗自己填的部分（非法地址根本不该拿去拼请求），再按系统级配置补齐留空字段
         r.base_url = roles.clean_base_url(r.base_url)
+        r = settings.resolved_role(r)
         secrets = _secrets(r)
         ctx = _Ctx(t0=t0, role=r, secrets=secrets)
         return ctx.run()
