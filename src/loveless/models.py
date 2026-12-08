@@ -24,8 +24,8 @@ from . import config
 from .schemas import (SECRET_FIELDS, DEFAULT_PERMISSION_MODE, DEFAULT_WAKE_ON, MemberState,
                       Message, Role, RoleBase, Turn)
 
-# 结构版本。对不上时先试原地迁移（搬得动的绝不删数据），搬不动才清开发数据
-# （清哪几张表写在 db._rebuild 里，roles / meta 永不在其中）。
+# 结构版本。对不上就直接清空重建运行数据表（清单写在 db.REBUILD_TABLES，roles / meta
+# 永不清空）。没发布过正式版本，群聊记录是开发数据——改了列就提一版，别写搬迁代码。
 SCHEMA_VERSION = "3"
 
 

@@ -13,7 +13,7 @@
 
 坑（踩过一次，别再踩）：在事务里做反射必须用 `inspect(conn)`，不能用 `inspect(conn.engine)`。
 StaticPool 下 engine 级 Inspector 会再借一次同一条 DBAPI 连接，用完回滚，
-把当前事务里还没提交的语句一起抹掉——搬表的 INSERT/DROP 就是这么无声消失的。
+把当前事务里还没提交的语句一起抹掉（当年搬表代码的 INSERT/DROP 就是这么无声消失的）。
 """
 
 from __future__ import annotations
@@ -32,11 +32,6 @@ from sqlalchemy.pool import StaticPool
 
 from . import config, models
 from .models import Base, CursorRow, MetaRow, MessageRow, QueueStateRow, TurnRow
-
-_OLD_MESSAGES = "_messages_old"
-# 老 messages 表必须有的列，缺一张就不是「v2 结构」，别硬搬
-_V2_COLUMNS = {"id", "room", "sender", "kind", "body", "meta", "ts"}
-
 
 def now_iso() -> str:
     """全仓唯一的时间戳口径：UTC、ISO8601、精确到秒。
@@ -183,66 +178,18 @@ def _stamp_version(conn: Connection) -> None:
                                            set_={"value": stmt.excluded.value}))
 
 
-def _copy_old_messages(conn: Connection) -> None:
-    """把老表的行按原 rowid 搬进新表。按 id 去重，所以搬一半崩了也能重跑。"""
-    conn.execute(text(
-        "INSERT INTO messages(seq,id,room,sender,kind,body,meta,ts) "
-        f"SELECT rowid,id,room,sender,kind,body,meta,ts FROM {_OLD_MESSAGES} "
-        "WHERE id NOT IN (SELECT id FROM messages)"))
-
-
-def _migrate_in_place(conn: Connection) -> bool:
-    """能不能把老结构原地搬到当前版本。返回 False = 搬不动，调用方去清运行数据。
-
-    v3 唯一的结构改动是 messages 的主键：旧表 `id TEXT PRIMARY KEY`，rowid 是隐式的；
-    新表把那个 rowid 显式命名成 `seq` 当主键，ORM 才有自增主键可用。因为 rowid 的取值
-    本来就等于 seq，游标水位（存的是消息 id）不用重算，历史消息一条都不用丢——所以搬表，不清库。
-
-    **每一步都得能重跑**：pysqlite 不会把 DDL 卷进事务（实测：BEGIN 之后 CREATE，再 ROLLBACK，
-    表还在），所以 RENAME 落盘后进程被杀，下次开库看到的就只有 `_messages_old`。
-    两个进程同时首启迁移也一样：先建出来的那个赢，后到的靠 checkfirst / IF EXISTS / 
-    id NOT IN 变成空操作，而不是报「表已存在」。
-    """
-    insp = inspect(conn)
-    cols = ({c["name"] for c in insp.get_columns("messages")}
-            if insp.has_table("messages") else set())
-    old_exists = insp.has_table(_OLD_MESSAGES)
-    migrated = "seq" in cols
-
-    if old_exists:
-        # 上一次搬表没跑完：临时表就是那份历史，补完它，别当成脏表删掉
-        if not migrated:
-            if cols:
-                return False        # 新表没建好、老表又是一副没见过的结构：交给兜底
-            MessageRow.__table__.create(conn, checkfirst=True)
-        _copy_old_messages(conn)
-        conn.execute(text(f"DROP TABLE IF EXISTS {_OLD_MESSAGES}"))
-        return True
-    if migrated or not cols:
-        return True                                  # 已是当前结构 / 全新库，没东西要搬
-    if not _V2_COLUMNS <= cols:
-        return False                                 # 结构对不上，别硬搬
-    conn.execute(text(f"ALTER TABLE messages RENAME TO {_OLD_MESSAGES}"))
-    # 老表的索引会跟着改名继续占着 ix_messages_room 这个名字，先腾出来
-    conn.execute(text("DROP INDEX IF EXISTS ix_messages_room"))
-    MessageRow.__table__.create(conn, checkfirst=True)
-    _copy_old_messages(conn)
-    conn.execute(text(f"DROP TABLE IF EXISTS {_OLD_MESSAGES}"))
-    return True
-
-
-# 兜底重建会**连结构一起**重来的表：代码不再认识它们的形状时，光清行没用（老结构
-# 还在那儿杵着，新代码一写就报 no such column），必须 DROP 掉让 create_all 重建。
+# 结构版本对不上就整张重建的表。roles / meta 不在其中：前者是配置与密钥，后者是
+# 记账——抹了就得重录一遍网关钥匙，还会让删掉的角色从 roles/*.yaml 里复活。
 REBUILD_TABLES = ("messages", "cursors", "turns", "queue_state")
 
 
 def _rebuild(conn: Connection) -> None:
-    """搬不动时的兜底：把群聊的运行数据表整个重建，角色与 meta 一个字节都不动。
+    """清空重建运行数据表：DROP 掉让 create_all 按当前模型重建（索引随表一起没了、再一起建）。
 
-    这是本仓唯一被允许抹数据的代码路径。queue_state 也在其中——它是调度器的
-    瞬时状态，留着只会显示「某某在思考」这种过期信息。
+    没发布过正式版本，群聊记录就是开发数据，不值得为它养一段只服务某一代库结构的搬迁代码。
+    本仓被允许抹数据的就是这里，且只抹这几张表。
     """
-    for name in (*REBUILD_TABLES, _OLD_MESSAGES):
+    for name in REBUILD_TABLES:
         conn.execute(text(f"DROP TABLE IF EXISTS {name}"))
 
 
@@ -291,17 +238,16 @@ def _add_missing_indexes(conn: Connection) -> None:
 
 
 def migrate(eng: Engine) -> None:
-    """建表 + 原地迁移 + 补列补索引 + 记版本。
+    """建表 + 补列补索引 + 记版本；结构版本对不上就清空重建运行数据表。
 
-    别指望"一个事务包住就原子"：SQLite 的 DDL 不在 pysqlite 的事务管辖里，RRENAME/CREATE
-    都是当场落盘的。所以这里的安全性来自**每一步都可重入**（见 _migrate_in_place），
-    失败就抛给 engine()，进程不会带着半个结构继续跑。
+    不做「保历史的原地迁移」：预发布阶段消息记录可以整张丢，改了列就提一版
+    SCHEMA_VERSION（README 同口径）。真正要保住的是**配置**——roles 与 meta 永不清空，
+    加字段靠下面的补列平滑过渡，不用重录网关密钥、也不会让删掉的角色从 yaml 里复活。
     """
     with _LOCK:
         with eng.begin() as conn:
             if _schema_version(conn) != models.SCHEMA_VERSION:
-                if not _migrate_in_place(conn):
-                    _rebuild(conn)
+                _rebuild(conn)
             Base.metadata.create_all(conn, checkfirst=True)
             _add_missing_columns(conn)
             _add_missing_indexes(conn)

@@ -1051,103 +1051,13 @@ def t_tx_rolls_back_the_whole_transaction() -> None:
     assert _has_role("dev"), "回滚没生效，角色行被删掉了"
 
 
-def t_old_database_migrates_without_losing_history() -> None:
-    """v2 → v3：messages 主键从 id TEXT 换成 seq INTEGER，历史行原地搬过来，一条不丢。
+def t_version_mismatch_wipes_runtime_but_keeps_config() -> None:
+    """结构版本对不上 = 清空重做：群聊记录可以整张丢，角色与 meta 记账一个都不许动。
 
-    seq 取的就是老表的 rowid，所以游标水位（存的是消息 id）不用重算——这条断言盯的
-    正是「升级不丢群聊历史」这件事，做不到就该报错而不是默默清库。
+    预发布阶段就这么定（见 db.REBUILD_TABLES 与 README）：不写保历史的原地迁移，
+    改列就提一版 SCHEMA_VERSION。但配置不能跟着丢——那要重录网关密钥，
+    而且 roles_seeded 一旦丢，被删掉的角色还会从 roles/*.yaml 里复活。
     """
-    import sqlite3
-
-    legacy = config.DATA_DIR / "legacy.sqlite3"
-    if legacy.exists():
-        legacy.unlink()
-    raw = sqlite3.connect(legacy)
-    raw.executescript(
-        "CREATE TABLE meta(key TEXT PRIMARY KEY, value TEXT NOT NULL);"
-        "INSERT INTO meta(key,value) VALUES('schema_version','2');"
-        "CREATE TABLE messages(id TEXT PRIMARY KEY, room TEXT NOT NULL, sender TEXT NOT NULL,"
-        " kind TEXT NOT NULL DEFAULT 'msg', body TEXT NOT NULL,"
-        " meta TEXT NOT NULL DEFAULT '{}', ts TEXT NOT NULL);"
-        "CREATE INDEX ix_messages_room ON messages(room);"
-        "INSERT INTO messages(id,room,sender,body,meta,ts)"
-        " VALUES('aaa','main','老板','老消息一','{\"human\":true}','2026-12-07T10:00:00+00:00'),"
-        "('bbb','main','dev','老消息二','{\"chain\":2}','2026-12-07T10:00:01+00:00');"
-        "CREATE TABLE cursors(room TEXT NOT NULL, who TEXT NOT NULL, last_id TEXT NOT NULL,"
-        " PRIMARY KEY (room, who));"
-        "INSERT INTO cursors VALUES('main','dev','bbb');"
-        "CREATE TABLE roles(name TEXT PRIMARY KEY, prompt TEXT NOT NULL DEFAULT '');"
-        "INSERT INTO roles(name,prompt) VALUES('dev','老角色');")
-    raw.commit()
-    raw.close()
-
-    saved = config.DB_PATH
-    config.DB_PATH = legacy
-    db.reconnect()
-    roles.reset_process_state()
-    try:
-        with db.ro() as s:
-            got = [(r.seq, r.id, r.body, r.meta) for r in
-                   s.scalars(select(models.MessageRow).order_by(models.MessageRow.seq)).all()]
-        assert got == [(1, "aaa", "老消息一", {"human": True}),
-                       (2, "bbb", "老消息二", {"chain": 2})], got
-        assert "_messages_old" not in _tables(), "搬完的临时表没清掉"
-        assert bus.get_cursor("main", "dev") == "bbb", "水位丢了"
-        assert bus.cursor_seqs("main") == {"dev": 2}, "id→seq 的映射在搬家后对不上了"
-        assert roles.get("dev").prompt == "老角色", "老库的角色行被重建掉了"
-        assert bus.meta_get("schema_version") == models.SCHEMA_VERSION
-        assert bus.post("main", "dev", "升级后新发的").seq == 3, "发号没接着 rowid 往下走"
-    finally:
-        config.DB_PATH = saved
-        db.reconnect()
-        roles.reset_process_state()
-
-
-def t_half_finished_migration_finishes_itself() -> None:
-    """搬表搬到一半被杀（临时表还在、新表已建好）：重开库要自己补完，而不是卡死或重复搬。"""
-    import sqlite3
-
-    stalled = config.DATA_DIR / "stalled.sqlite3"
-    if stalled.exists():
-        stalled.unlink()
-    raw = sqlite3.connect(stalled)
-    raw.executescript(
-        "CREATE TABLE meta(key TEXT PRIMARY KEY, value TEXT NOT NULL);"
-        "INSERT INTO meta(key,value) VALUES('schema_version','2');"
-        # 新结构已经建出来了，但还是空的；数据全在改名后的临时表里
-        "CREATE TABLE messages(seq INTEGER PRIMARY KEY, id TEXT NOT NULL UNIQUE,"
-        " room TEXT NOT NULL, sender TEXT NOT NULL, kind TEXT NOT NULL DEFAULT 'msg',"
-        " body TEXT NOT NULL, meta TEXT NOT NULL DEFAULT '{}', ts TEXT NOT NULL);"
-        "CREATE TABLE _messages_old(id TEXT PRIMARY KEY, room TEXT NOT NULL,"
-        " sender TEXT NOT NULL, kind TEXT NOT NULL DEFAULT 'msg', body TEXT NOT NULL,"
-        " meta TEXT NOT NULL DEFAULT '{}', ts TEXT NOT NULL);"
-        "INSERT INTO _messages_old(id,room,sender,body,meta,ts)"
-        " VALUES('x1','main','老板','补搬一','{}','t'),"
-        "('x2','main','dev','补搬二','{}','t');")
-    raw.commit()
-    raw.close()
-
-    saved = config.DB_PATH
-    config.DB_PATH = stalled
-    db.reconnect()
-    roles.reset_process_state()
-    try:
-        with db.ro() as s:
-            got = [(r.seq, r.id, r.body) for r in
-                   s.scalars(select(models.MessageRow).order_by(models.MessageRow.seq)).all()]
-        assert got == [(1, "x1", "补搬一"), (2, "x2", "补搬二")], got
-        assert "_messages_old" not in _tables(), "补完没清临时表，下次开库会一直撞"
-        db.reconnect()                       # 再来一次，确认不会重复插
-        roles.reset_process_state()
-        assert _row_count(models.MessageRow) == 2
-    finally:
-        config.DB_PATH = saved
-        db.reconnect()
-        roles.reset_process_state()
-
-
-def t_unrecognized_structure_is_rebuilt_but_roles_survive() -> None:
-    """结构完全不认识（搬不动）时：只重建运行数据表，角色行与 meta 记账一个都不许动。"""
     import sqlite3
 
     weird = config.DATA_DIR / "weird.sqlite3"
@@ -1438,100 +1348,6 @@ def t_every_api_endpoint_declares_a_response_model() -> None:
 
 
 # ------------------------------------------------------------ 库：迁移必须可重入
-
-
-def t_migration_survives_crash_between_the_two_ddls() -> None:
-    """RENAME 已落盘、CREATE 还没建就崩了：库里只剩 `_messages_old`，重开必须自己补完。
-
-    pysqlite 不把 DDL 卷进事务（BEGIN 之后 CREATE 再 ROLLBACK，表还在），所以这个形状
-    不需要断电就能出现——另一进程持写锁超时、磁盘满、Ctrl+C 都够。
-    修不好它，整个库会永久开不了（NoSuchTableError），历史消息困在临时表里没人看得见。
-    """
-    import sqlite3
-
-    f = config.DATA_DIR / "half.sqlite3"
-    if f.exists():
-        f.unlink()
-    raw = sqlite3.connect(f)
-    raw.executescript(
-        "CREATE TABLE meta(key TEXT PRIMARY KEY, value TEXT NOT NULL);"
-        "INSERT INTO meta(key,value) VALUES('schema_version','2'),('roles_seeded','1');"
-        # messages 已经不在了（改名成了临时表），新表还没建出来
-        "CREATE TABLE _messages_old(id TEXT PRIMARY KEY, room TEXT NOT NULL,"
-        " sender TEXT NOT NULL, kind TEXT NOT NULL DEFAULT 'msg', body TEXT NOT NULL,"
-        " meta TEXT NOT NULL DEFAULT '{}', ts TEXT NOT NULL);"
-        "INSERT INTO _messages_old(id,room,sender,body,meta,ts)"
-        " VALUES('q1','main','老板','幸存一','{}','t'),('q2','main','dev','幸存二','{}','t');"
-        "CREATE TABLE roles(name TEXT PRIMARY KEY, prompt TEXT NOT NULL DEFAULT '',"
-        " auth_token TEXT NOT NULL DEFAULT '', updated TEXT NOT NULL DEFAULT '');"
-        "INSERT INTO roles(name,prompt,auth_token) VALUES('dev','留着我','" + FAKE_TOKEN + "');")
-    raw.commit()
-    raw.close()
-
-    saved = config.DB_PATH
-    config.DB_PATH = f
-    db.reconnect()
-    roles.reset_process_state()
-    try:
-        with db.ro() as s:
-            got = [(r.seq, r.id, r.body) for r in
-                   s.scalars(select(models.MessageRow).order_by(models.MessageRow.seq)).all()]
-        assert got == [(1, "q1", "幸存一"), (2, "q2", "幸存二")], got
-        assert "_messages_old" not in _tables(), _tables()
-        assert roles.load("dev").auth_token == FAKE_TOKEN, "补结构时把角色动了"
-        assert bus.meta_get("roles_seeded") == "1"
-    finally:
-        config.DB_PATH = saved
-        db.reconnect()
-        roles.reset_process_state()
-
-
-def t_migration_tolerates_the_other_process_finishing_first() -> None:
-    """两个进程同时首启迁移同一个 v2 库：后到的那个必须把「表已存在 / 临时表已被删」当空操作。
-
-    这里直接把对方赢了的两种终态摆出来：新表已建好且已有行、临时表还在。
-    补搬靠 id NOT IN 幂等，删临时表用 IF EXISTS，建表用 checkfirst。
-    """
-    import sqlite3
-
-    f = config.DATA_DIR / "race.sqlite3"
-    if f.exists():
-        f.unlink()
-    raw = sqlite3.connect(f)
-    raw.executescript(
-        "CREATE TABLE meta(key TEXT PRIMARY KEY, value TEXT NOT NULL);"
-        "INSERT INTO meta(key,value) VALUES('schema_version','2');"
-        "CREATE TABLE messages(seq INTEGER PRIMARY KEY, id TEXT NOT NULL UNIQUE,"
-        " room TEXT NOT NULL, sender TEXT NOT NULL, kind TEXT NOT NULL DEFAULT 'msg',"
-        " body TEXT NOT NULL, meta TEXT NOT NULL DEFAULT '{}', ts TEXT NOT NULL);"
-        # 对方已经搬完，只有临时表没来得及删（或两边同时搬）
-        "INSERT INTO messages(seq,id,room,sender,body,meta,ts)"
-        " VALUES(1,'w1','main','老板','搬好了','{}','t');"
-        "CREATE TABLE _messages_old(id TEXT PRIMARY KEY, room TEXT NOT NULL,"
-        " sender TEXT NOT NULL, kind TEXT NOT NULL DEFAULT 'msg', body TEXT NOT NULL,"
-        " meta TEXT NOT NULL DEFAULT '{}', ts TEXT NOT NULL);"
-        "INSERT INTO _messages_old(id,room,sender,body,meta,ts)"
-        " VALUES('w1','main','老板','搬好了','{}','t'),('w2','main','dev','后来的','{}','t');")
-    raw.commit()
-    raw.close()
-
-    saved = config.DB_PATH
-    config.DB_PATH = f
-    db.reconnect()
-    roles.reset_process_state()
-    try:
-        with db.ro() as s:
-            got = [(r.seq, r.id) for r in
-                   s.scalars(select(models.MessageRow).order_by(models.MessageRow.seq)).all()]
-        assert got == [(1, "w1"), (2, "w2")], got          # 已有行不重复插，缺的那条补上
-        assert "_messages_old" not in _tables()
-        db.reconnect()
-        roles.reset_process_state()
-        assert _row_count(models.MessageRow) == 2, "再开一次不该又搬一遍"
-    finally:
-        config.DB_PATH = saved
-        db.reconnect()
-        roles.reset_process_state()
 
 
 def t_failed_migration_does_not_leave_a_broken_engine() -> None:
