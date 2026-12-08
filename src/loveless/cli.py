@@ -254,9 +254,17 @@ def tail(lines: int) -> None:
 
 
 def _cred_hint(r: roles.Role) -> str:
-    """密钥只报「配没配 + 尾 4 位」：终端会滚进日志和截图，原文不能出来。"""
+    """密钥只报「配没配 + 尾 4 位」：终端会滚进日志和截图，原文不能出来。
+
+    角色没自带就报系统级那两把——口径必须与网关列的「跟随系统网关」一致，
+    否则同一行会出现「网关=跟随系统网关 密钥=未配」而实际注入了系统密钥的自相矛盾。
+    """
     bits = [f"{k} …{v[-4:]}" for k, v in (("token", r.auth_token), ("key", r.api_key)) if v]
-    return "已配(" + ", ".join(bits) + ")" if bits else "未配"
+    if bits:
+        return "已配(" + ", ".join(bits) + ")"
+    g = settings.get()
+    sys_bits = [f"{k}(系统) …{v[-4:]}" for k, v in (("token", g.auth_token), ("key", g.api_key)) if v]
+    return "已配(系统: " + ", ".join(sys_bits) + ")" if sys_bits else "未配"
 
 
 def _gw_label(role: roles.Role) -> str:
@@ -294,12 +302,14 @@ cli.add_command(roles_cmd, "roles")
               help="从文件读系统提示词")
 @click.option("--goal", default=None, help="角色目标，拼在系统提示词后面")
 @click.option("--backstory", default=None, help="角色背景，拼在系统提示词后面")
-@click.option("--model", default=None, help="模型别名，如 Fast / Ultimate")
+@click.option("--model", default=None,
+              help="模型别名，如 Fast / Ultimate；留空=跟随系统级默认")
 @click.option("--wake", type=click.Choice(list(roles.WAKE_ONS)), default=None,
               help="唤醒规则：被 @ 才醒 / 全员发言都醒 / 永不自动醒")
 @click.option("--perm", type=click.Choice(list(roles.PERMISSION_MODES)),
               default=None, help="权限模式")
-@click.option("--effort", default=None, help="思考强度，如 low / medium / high")
+@click.option("--effort", default=None,
+              help="思考强度，如 low / medium / high；留空=跟随系统级默认")
 @click.option("--tools", default=None, help="逗号分隔白名单，如 Read,Write,Bash")
 @click.option("--memory", type=click.Choice(["on", "off"]), default=None,
               help="长期记忆：off 会清空库里的取值，不是只关掉开关")
@@ -307,7 +317,7 @@ cli.add_command(roles_cmd, "roles")
               help=">0 时传给 --max-turns，限制单轮工具调用轮数")
 @click.option("--base-url", "base_url", default=None,
               help="该角色专属的上游网关，起 claude 时注入 ANTHROPIC_BASE_URL；"
-                   "留空=不注入，由 claude 自己的环境/登录态决定")
+                   "留空=跟随系统级配置（两级都没配才由 claude 自己的环境/登录态决定）")
 @click.option("--token", default=None,
               help="Bearer 密钥（注入 ANTHROPIC_AUTH_TOKEN）。存进本地 SQLite（.loveless/ 已 "
                    "gitignore，别提交库文件）；注意命令行里的它会进 shell 历史，敏感场景改用前端填")
@@ -353,7 +363,7 @@ def add(name: str, prompt: str | None, prompt_file: str | None, goal: str | None
         click.echo(str(e), err=True)
         raise SystemExit(2)
     click.echo(f"已保存角色 {saved}（roles 表）")
-    if roles.has_credentials(r):
+    if roles.has_credentials(r) or settings.has_gateway():
         click.echo(f"  网关={_gw_label(r)}，验证一下：uv run loveless probe {saved}")
 
 

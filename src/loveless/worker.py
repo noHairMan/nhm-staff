@@ -156,6 +156,13 @@ def run_turn(role: roles.Role, room: str, roster: list[str], trigger: str,
     sid_saved = session_file.read_text(encoding="utf-8").strip() if session_file.is_file() else ""
     # 生效配置在这里解析一次（角色 → 系统 → 兜底），整轮只用这一份，别中途各拼各的
     llm = settings.effective_llm(role)
+    # 失败文本的脱敏名单必须含**生效**的那两把：角色留空时密钥来自系统级（只存在库里），
+    # ambient_secrets 看不见它——漏了就会随失败播报原文泄进无鉴权群聊与 turns.error。
+    eff_secrets = [s for s in (llm.auth_token, llm.api_key) if s]
+
+    def mask_err(text: str) -> str:
+        return roles.mask_secrets(text, [*roles.secret_values(role), *eff_secrets,
+                                         *roles.ambient_secrets()])
     args = _build_args(role, llm, roster, sid_saved)
 
     turn_id = bus.turn_start(room, role.name, trigger)
@@ -196,12 +203,10 @@ def run_turn(role: roles.Role, room: str, roster: list[str], trigger: str,
         # 失败文本会进群聊 / turns.error / queue_state，那些口子都没鉴权：在源头脱敏，
         # 别指望每个出口都记得过滤（claude 的报错常把整个网关 URL 或环境变量回显出来）。
         if data is None:
-            err = roles.mask_for(role,
-                                 f"第 {attempt} 次：无法解析 CLI 输出 (rc={proc.returncode}): "
-                                 f"{raw[-300:] or (proc.stderr or '')[-300:]}")
+            err = mask_err(f"第 {attempt} 次：无法解析 CLI 输出 (rc={proc.returncode}): "
+                           f"{raw[-300:] or (proc.stderr or '')[-300:]}")
         elif data.get("is_error"):
-            err = roles.mask_for(role,
-                                 f"第 {attempt} 次：{(data.get('result') or '').strip()[:300] or 'is_error'}")
+            err = mask_err(f"第 {attempt} 次：{(data.get('result') or '').strip()[:300] or 'is_error'}")
         else:
             err = ""
 

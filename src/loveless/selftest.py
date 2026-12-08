@@ -19,6 +19,7 @@ import urllib.error
 import re
 import shutil
 import sqlite3
+import subprocess
 from contextlib import contextmanager
 from pathlib import Path
 
@@ -657,6 +658,31 @@ def t_settings_api_three_state_and_400() -> None:
     _wipe_llm()
 
 
+def t_settings_probe_endpoint_tests_the_form_not_the_db() -> None:
+    """系统探针测的是「表单保存后会是什么」：表单清空的字段不许被库里旧值偷偷还原。"""
+    _wipe_llm()
+    settings.save(settings.SystemLLM(model="SYS-M9", base_url="https://stored.test",
+                                     auth_token=FAKE_TOKEN))
+    from fastapi.testclient import TestClient
+
+    from . import api as api_mod, probe
+    client = TestClient(api_mod.create_app())
+    stub = _stub_post(status=200, text="{}")
+    with _no_global_gateway(), _stub(probe, "_post", stub):
+        res = client.post("/api/settings/llm/probe", json={"base_url": ""}).json()
+    assert stub.calls == [], f"表单清空了网关，探针却拿库里的旧地址打了请求：{stub.calls}"
+    assert (res["ok"], res["stage"]) == (False, "invalid"), res
+    # 反证：表单真填了地址就照表单测，清了模型就兜 config 默认
+    stub2 = _stub_post(status=200, text="{}")
+    with _no_global_gateway(), _stub(probe, "_post", stub2):
+        res2 = client.post("/api/settings/llm/probe",
+                           json={"base_url": "https://form.test", "model": ""}).json()
+    assert stub2.calls[0]["url"] == "https://form.test/v1/messages", stub2.calls
+    assert stub2.calls[0]["body"]["model"] == config.DEFAULT_MODEL, stub2.calls
+    assert res2["probed"]["base_url"] == "https://form.test", res2["probed"]
+    _wipe_llm()
+
+
 def t_system_llm_fields_and_columns_stay_in_sync() -> None:
     """SystemLLM 的字段与 system_llm 表的列对齐：加字段漏加列当场咬人。"""
     cols = set(models.SystemLLMRow.__table__.columns.keys())
@@ -748,6 +774,37 @@ def t_worker_args_use_effective_llm() -> None:
     env = roles.runtime_env(settings.resolved_role(role), {"PATH": "/usr/bin"})
     assert env["ANTHROPIC_BASE_URL"] == "https://sysgw.test", env
     assert env["ANTHROPIC_AUTH_TOKEN"] == FAKE_TOKEN, env
+    _wipe_llm()
+
+
+def t_worker_failure_masks_effective_secrets() -> None:
+    """失败播报/turns.error 的脱敏名单必须含**生效**密钥：角色留空 + 系统级密钥回显时不许漏原文。
+
+    角色密钥留空时它的生效密钥来自 system_llm（只存在库里，不在进程环境），
+    mask_for(role, ...) 的名单盖不住它——变异：把名单改回 role-only，本条必 FAIL。
+    """
+    _wipe_llm()
+    from . import worker
+    settings.save(settings.SystemLLM(base_url="https://sysgw.test", auth_token=FAKE_TOKEN))
+    roles.save(_role(name="dev", model="", effort=""))        # 密钥留空 = 跟随系统
+    bus.post(config.ROOM, "老板", "开工", "msg", {"human": True})
+    err_body = json.dumps({"type": "result", "is_error": True, "session_id": "s1",
+                           "result": f"upstream rejected credential {FAKE_TOKEN}"})
+    proc = subprocess.CompletedProcess(args=[], returncode=0, stdout=err_body, stderr="")
+    with _stub(config, "RETRIES", 1), _stub(config, "MIN_CALL_INTERVAL", 0.0), \
+         _stub(worker, "_wait_slot", lambda: None), \
+         _stub(worker.subprocess, "run", lambda *a, **k: proc):
+        res = worker.run_turn(roles.load("dev"), config.ROOM, ["dev"], "测试")
+    assert res["state"] == "failed", res
+    msgs = [m.body for m in bus.history(config.ROOM, limit=10)]
+    blob = " | ".join(msgs)
+    assert FAKE_TOKEN not in blob, f"群播报泄了生效密钥原文：{msgs}"
+    assert "***" in blob, f"播报没打码（名单可能整个失效）：{blob}"
+    with db.ro() as s:
+        errs = list(s.scalars(select(models.TurnRow.error)).all())
+    blob2 = " | ".join(errs)
+    assert FAKE_TOKEN not in blob2 and "***" in blob2, f"turns.error 泄了生效密钥：{errs}"
+    _wipe_runtime()
     _wipe_llm()
 
 
@@ -1227,7 +1284,15 @@ def t_version_mismatch_wipes_runtime_but_keeps_config() -> None:
         "INSERT INTO messages VALUES('不认识的老表');"
         "CREATE TABLE roles(name TEXT PRIMARY KEY, prompt TEXT NOT NULL DEFAULT '',"
         " auth_token TEXT NOT NULL DEFAULT '', updated TEXT NOT NULL DEFAULT '');"
-        "INSERT INTO roles(name,prompt,auth_token) VALUES('dev','老角色','" + FAKE_TOKEN + "');")
+        "INSERT INTO roles(name,prompt,auth_token) VALUES('dev','老角色','" + FAKE_TOKEN + "');"
+        # system_llm 预先放一行：版本对撞重建后这行必须原样还在——配置表进了 REBUILD_TABLES
+        # 这条断言就会咬（变异：把 system_llm 加进重建清单，本条 FAIL）
+        "CREATE TABLE system_llm(id INTEGER PRIMARY KEY, model TEXT NOT NULL DEFAULT '',"
+        " effort TEXT NOT NULL DEFAULT '', base_url TEXT NOT NULL DEFAULT '',"
+        " auth_token TEXT NOT NULL DEFAULT '', api_key TEXT NOT NULL DEFAULT '',"
+        " updated TEXT NOT NULL DEFAULT '');"
+        "INSERT INTO system_llm(id,model,effort,base_url,auth_token,api_key,updated)"
+        " VALUES(1,'SYS-KEEP-7','high','https://keep.test','" + FAKE_TOKEN + "','KEY-KEEP-9','t0');")
     raw.commit()
     raw.close()
 
@@ -1242,6 +1307,10 @@ def t_version_mismatch_wipes_runtime_but_keeps_config() -> None:
         assert _row_count(models.MessageRow) == 0, "认不出来的消息结构只能重建，别硬读"
         assert bus.meta_get("roles_seeded") == "1", "meta 被重建掉了，删掉的角色会从 yaml 复活"
         assert roles.load("dev").auth_token == FAKE_TOKEN, "重建把角色密钥抹了"
+        llm = settings.get()
+        assert (llm.model, llm.effort) == ("SYS-KEEP-7", "high"), llm
+        assert (llm.base_url, llm.auth_token, llm.api_key) == \
+            ("https://keep.test", FAKE_TOKEN, "KEY-KEEP-9"), llm
         assert bus.meta_get("schema_version") == models.SCHEMA_VERSION
         assert bus.post("main", "dev", "重建后照样能写").seq == 1
     finally:
@@ -1493,15 +1562,30 @@ def t_every_api_endpoint_declares_a_response_model() -> None:
 
     from . import api as api_mod
 
-    want = {"/api/messages": schemas.MessagesResponse, "/api/say": schemas.SayResponse,
-            "/api/roles": schemas.RolesResponse, "/api/roles/{name}": schemas.RoleNameResponse,
-            "/api/roles/probe": schemas.ProbeResult, "/api/status": schemas.StatusResponse,
-            "/api/wake": schemas.WakeResponse, "/api/workdir": schemas.WorkdirResponse,
-            "/api/settings/llm": schemas.SystemLLMPublic,
-            "/api/settings/llm/probe": schemas.ProbeResult}
+    # 键是 (方法, 路径)：GET/PUT 同路径共用一个 response_model，按 path 建字典会塌缩成
+    # 一条，单边漏挂测不出来（变异：删掉 PUT 的 response_model，本条 FAIL）
+    want = {("GET", "/api/messages"): schemas.MessagesResponse,
+            ("POST", "/api/say"): schemas.SayResponse,
+            ("GET", "/api/roles"): schemas.RolesResponse,
+            ("PUT", "/api/roles/{name}"): schemas.RoleNameResponse,
+            ("DELETE", "/api/roles/{name}"): schemas.RoleNameResponse,
+            ("POST", "/api/roles/probe"): schemas.ProbeResult,
+            ("GET", "/api/status"): schemas.StatusResponse,
+            ("POST", "/api/wake"): schemas.WakeResponse,
+            ("GET", "/api/workdir"): schemas.WorkdirResponse,
+            ("GET", "/api/settings/llm"): schemas.SystemLLMPublic,
+            ("PUT", "/api/settings/llm"): schemas.SystemLLMPublic,
+            ("POST", "/api/settings/llm/probe"): schemas.ProbeResult}
     app = api_mod.create_app()
-    got = {r.path: r.response_model for r in app.routes
-           if getattr(r, "response_model", None) is not None}
+    got = {}
+    for r in app.routes:
+        m = getattr(r, "response_model", None)
+        if m is None:
+            continue
+        for meth in sorted(getattr(r, "methods", ())):
+            if meth in ("HEAD", "OPTIONS"):      # GET 路由会自动捎带 HEAD，别让它撑爆映射
+                continue
+            got[(meth, r.path)] = m
     assert got == want, {k: getattr(v, "__name__", v) for k, v in got.items()}
     assert all(isinstance(m, type) and issubclass(m, pydantic.BaseModel) for m in got.values())
 
@@ -1975,15 +2059,30 @@ def t_api_response_models_are_exact() -> None:
 
     from . import api as api_mod
 
-    want = {"/api/messages": schemas.MessagesResponse, "/api/say": schemas.SayResponse,
-            "/api/roles": schemas.RolesResponse, "/api/roles/{name}": schemas.RoleNameResponse,
-            "/api/roles/probe": schemas.ProbeResult, "/api/status": schemas.StatusResponse,
-            "/api/wake": schemas.WakeResponse, "/api/workdir": schemas.WorkdirResponse,
-            "/api/settings/llm": schemas.SystemLLMPublic,
-            "/api/settings/llm/probe": schemas.ProbeResult}
+    # 键是 (方法, 路径)：GET/PUT 同路径共用一个 response_model，按 path 建字典会塌缩成
+    # 一条，单边漏挂测不出来（变异：删掉 PUT 的 response_model，本条 FAIL）
+    want = {("GET", "/api/messages"): schemas.MessagesResponse,
+            ("POST", "/api/say"): schemas.SayResponse,
+            ("GET", "/api/roles"): schemas.RolesResponse,
+            ("PUT", "/api/roles/{name}"): schemas.RoleNameResponse,
+            ("DELETE", "/api/roles/{name}"): schemas.RoleNameResponse,
+            ("POST", "/api/roles/probe"): schemas.ProbeResult,
+            ("GET", "/api/status"): schemas.StatusResponse,
+            ("POST", "/api/wake"): schemas.WakeResponse,
+            ("GET", "/api/workdir"): schemas.WorkdirResponse,
+            ("GET", "/api/settings/llm"): schemas.SystemLLMPublic,
+            ("PUT", "/api/settings/llm"): schemas.SystemLLMPublic,
+            ("POST", "/api/settings/llm/probe"): schemas.ProbeResult}
     app = api_mod.create_app()
-    got = {r.path: r.response_model for r in app.routes
-           if getattr(r, "response_model", None) is not None}
+    got = {}
+    for r in app.routes:
+        m = getattr(r, "response_model", None)
+        if m is None:
+            continue
+        for meth in sorted(getattr(r, "methods", ())):
+            if meth in ("HEAD", "OPTIONS"):      # GET 路由会自动捎带 HEAD，别让它撑爆映射
+                continue
+            got[(meth, r.path)] = m
     assert got == want, {k: getattr(v, "__name__", v) for k, v in got.items()}
     assert all(isinstance(m, type) and issubclass(m, pydantic.BaseModel) for m in got.values())
 

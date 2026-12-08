@@ -275,21 +275,23 @@ def _as_role(role) -> roles.Role:
     return roles.Role(name=str(getattr(role, "name", "") or ""))
 
 
-def probe(role) -> dict:
+def probe(role, *, resolve: bool = True) -> dict:
     """最小化探测一个角色的网关配置：一次 max_tokens=1 的 ping，仅此而已。
 
     role 可以是已落库的 Role，也可以是还没存的候选（用户刚敲进表单的那份）。
-    留空的 model/effort/网关字段在这里按系统级配置补齐——探针测的是「真用的时候
-    会是什么」，不是表单原文；补齐后才清洗、才发请求。
+    resolve=True（默认）：角色留空的 model/effort/网关字段先按系统级配置补齐——探针测的
+    是「真用的时候会是什么」。系统级探针的候选已是最终形态（表单清空 = 保存后也为空），
+    必须传 resolve=False，否则库里旧值会把刚清空的字段偷偷填回去，测出相反的结论。
     """
     t0 = time.monotonic()
     r = _as_role(role) if isinstance(role, (roles.Role, dict)) else roles.Role(name="")
     secrets: list[str] = []
     try:
         r = _as_role(role)
-        # 先清洗自己填的部分（非法地址根本不该拿去拼请求），再按系统级配置补齐留空字段
+        # 先清洗自己填的部分（非法地址根本不该拿去拼请求），再按需补齐留空字段
         r.base_url = roles.clean_base_url(r.base_url)
-        r = settings.resolved_role(r)
+        if resolve:
+            r = settings.resolved_role(r)
         secrets = _secrets(r)
         ctx = _Ctx(t0=t0, role=r, secrets=secrets)
         return ctx.run()

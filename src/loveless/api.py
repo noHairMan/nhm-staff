@@ -310,15 +310,20 @@ def create_app() -> FastAPI:
             llm = settings.apply_patch(settings.get(), body.model_dump())   # base_url 在这清洗
         except ValueError as e:
             raise HTTPException(400, str(e))
-        cand = roles.Role(name="(系统)", prompt="连通性测试占位")
-        cand = settings.resolved_role(cand.model_copy(update=llm.model_dump()))
+        # 候选直接按「表单保存后会是什么」拼：清空的字段就是空（model/effort 只兜 config 默认），
+        # 不许再走 resolved_role 把库里旧值填回来——那会测出与保存后行为相反的结论。
+        cand = roles.Role(name="(系统)", prompt="连通性测试占位").model_copy(update={
+            "model": llm.model or config.DEFAULT_MODEL,
+            "effort": llm.effort or config.DEFAULT_EFFORT,
+            "base_url": llm.base_url, "auth_token": llm.auth_token, "api_key": llm.api_key,
+        })
         with _PROBE_LOCK:
             if "(系统)" in _PROBE_BUSY:
                 return _probe_failed(cand, f"已有一个测试在跑（最长 {config.PROBE_TIMEOUT:.0f}s），等它结束再点。")
             _PROBE_BUSY.add("(系统)")
         try:
             from . import probe as probe_mod         # 懒加载：只有点测试按钮才需要它
-            res = probe_mod.probe(cand)
+            res = probe_mod.probe(cand, resolve=False)
         except Exception as e:       # 探针内部已吞掉一切异常，这里只兜"实现被改坏"这种情况
             res = {"ok": False, "stage": "http", "status": None, "latency_ms": 0,
                    "detail": f"探针没能跑起来：{type(e).__name__} {e}", "checked_at": bus.now_iso()}

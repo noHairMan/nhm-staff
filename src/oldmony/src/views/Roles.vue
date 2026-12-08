@@ -119,6 +119,11 @@ const sysCleared = ref({ token: false, key: false })
 const sysHasGateway = computed(() =>
   !!(sys.value && (sys.value.base_url || sys.value.auth_token_set || sys.value.api_key_set)))
 
+// 密钥口径与后端 probe.summary 一致（auth_token 或 api_key 配了才算），系统只配 base_url
+// 不代表探针带了密钥——用 sysHasGateway 兜底会把「只配了地址」报成「已带上」。
+const sysHasKey = computed(() =>
+  !!(sys.value && (sys.value.auth_token_set || sys.value.api_key_set)))
+
 const sysBaseUrlBad = computed(() => {
   const u = sysForm.value.base_url.trim()
   return !!u && !/^https?:\/\/\S{2,}$/i.test(u)
@@ -132,15 +137,21 @@ async function loadSys() {
   }
 }
 
-function openSys() {
+async function openSys() {
+  // 没成功读到系统配置就别开编辑：全空表单一保存会把库里已存的 model/base_url 清掉
+  if (!sys.value) await loadSys()
+  if (!sys.value) {
+    toast.value = '系统默认没读到，不能盲编辑：先等页面重新加载成功'
+    return
+  }
   sysOpen.value = true
   sysProbe.value = null
   sysCleared.value = { token: false, key: false }
   const s = sys.value
   sysForm.value = {
-    model: s?.model || '',
-    effort: s?.effort || '',
-    base_url: s?.base_url || '',
+    model: s.model,
+    effort: s.effort,
+    base_url: s.base_url,
     auth_token: '',
     api_key: '',
   }
@@ -164,11 +175,18 @@ function sysBody(): SystemLLMPatch {
 }
 
 async function saveSys() {
+  if (!sys.value) {         // 没成功读过就存 = 用全空表单盲存，会清掉已存配置
+    toast.value = '系统默认没读到，不能盲存：先刷新页面再试'
+    bad.value = true
+    return
+  }
   if (sysBaseUrlBad.value) return
   sysSaving.value = true
   try {
     sys.value = await api.saveLLMSettings(sysBody())
     toast.value = '系统默认已保存：留空模型字段的角色立刻跟随新值'
+    // 保存已生效，「撤销清除」许诺的撤销在服务端已无从谈起，必须把清除旗标归零
+    sysCleared.value = { token: false, key: false }
     sysProbe.value = null
   } catch (e) {
     toast.value = `保存失败：${(e as Error).message}`
@@ -185,9 +203,24 @@ async function probeSys() {
   try {
     sysProbe.value = await api.probeLLMSettings(sysBody())
   } catch (e) {
-    sysProbe.value = failProbe((e as Error).message)
+    sysProbe.value = failSysProbe((e as Error).message)
   } finally {
     sysProbing.value = false
+  }
+}
+
+// 系统卡片自己的失败摘要：从 sysForm 取值。别复用 failProbe——它读角色编辑器，
+// 而系统卡片与角色编辑器互不互斥，会把另一个角色的配置当成系统探测摘要展示。
+function failSysProbe(msg: string): ProbeResult {
+  const f = sysForm.value
+  const hasKey = !!(f.auth_token.trim() || f.api_key.trim() ||
+    (sys.value?.auth_token_set && !sysCleared.value.token) ||
+    (sys.value?.api_key_set && !sysCleared.value.key))
+  return {
+    ok: false, stage: 'invalid', status: null, latency_ms: 0,
+    detail: `测试请求没发出去：${msg}`,
+    checked_at: new Date().toISOString(),
+    probed: { name: '(系统)', model: f.model.trim(), base_url: f.base_url.trim(), has_auth: hasKey },
   }
 }
 
@@ -242,6 +275,12 @@ function secretHint(set: boolean, hint: string) {
   // 留空的语义只讲用户关心的结果：这一项不单独设，跟随系统级配置（系统也没配才轮到
   // claude 自己已有的配置）。别在界面上讲环境变量命名空间之类的实现细节。
   return set ? `已配置 ····${hint}（留空保持不变）` : '留空 = 跟随系统默认'
+}
+
+function sysSecretHint(set: boolean, hint: string) {
+  // 系统级字段自己就是默认值，不能再说「跟随系统」——那是自指：留空的最终语义
+  // 是交给 claude 自己已有的配置（与「清除」后的警告文案同一口径）。
+  return set ? `已配置 ····${hint}（留空保持不变）` : '留空 = 用 claude 已有的配置'
 }
 
 function clearSecret(which: 'token' | 'key') {
@@ -313,7 +352,7 @@ function failProbe(msg: string): ProbeResult {
     checked_at: new Date().toISOString(),
     probed: {
       name: r?.name.trim() || '', model: r?.model.trim() || sys.value?.model || '',
-      base_url: (r?.base_url || '').trim(), has_auth: hasOwnKey.value || sysHasGateway.value,
+      base_url: (r?.base_url || '').trim(), has_auth: hasOwnKey.value || sysHasKey.value,
     },
   }
 }
@@ -436,7 +475,7 @@ onMounted(() => {
             </div>
             <input type="password" v-model="sysForm.auth_token" autocomplete="new-password"
                    @input="sysCleared.token = false"
-                   :placeholder="secretHint(!!sys?.auth_token_set, sys?.auth_token_hint || '')" />
+                   :placeholder="sysSecretHint(!!sys?.auth_token_set, sys?.auth_token_hint || '')" />
             <p v-if="sysCleared.token" class="warn">保存后系统不再自带 Bearer，
               跟随它的角色改用 claude 已有的配置。</p>
           </div>
@@ -448,7 +487,7 @@ onMounted(() => {
             </div>
             <input type="password" v-model="sysForm.api_key" autocomplete="new-password"
                    @input="sysCleared.key = false"
-                   :placeholder="secretHint(!!sys?.api_key_set, sys?.api_key_hint || '')" />
+                   :placeholder="sysSecretHint(!!sys?.api_key_set, sys?.api_key_hint || '')" />
             <p v-if="sysCleared.key" class="warn">保存后系统不再自带 x-api-key，
               跟随它的角色改用 claude 已有的配置。</p>
           </div>
@@ -468,6 +507,10 @@ onMounted(() => {
               · 密钥 {{ sysProbe.probed.has_auth ? '已带上' : '未带' }}</div>
           </div>
         </template>
+        <!-- 预设下拉放系统卡片里（它永远在 DOM）：放角色编辑抽屉内的话，抽屉一关，
+             系统表单的 model/effort 输入就丢了 datalist -->
+        <datalist id="model-presets"><option v-for="m in MODEL_PRESETS" :key="m" :value="m" /></datalist>
+        <datalist id="effort-presets"><option v-for="m in EFFORT_PRESETS" :key="m" :value="m" /></datalist>
       </div>
       <div class="grid">
         <div v-for="r in roles" :key="r.name" class="card">
@@ -504,13 +547,11 @@ onMounted(() => {
           <label>模型（可自填网关侧的名字）</label>
           <input v-model="editing.model" list="model-presets"
                  :placeholder="sys?.model ? `留空跟随系统（当前 ${sys.model}）` : '留空跟随系统'" />
-          <datalist id="model-presets"><option v-for="m in MODEL_PRESETS" :key="m" :value="m" /></datalist>
         </div>
         <div class="field">
           <label>思考强度（可自定义）</label>
           <input v-model="editing.effort" list="effort-presets"
                  :placeholder="sys?.effort ? `留空跟随系统（当前 ${sys.effort}）` : '留空跟随系统'" />
-          <datalist id="effort-presets"><option v-for="m in EFFORT_PRESETS" :key="m" :value="m" /></datalist>
         </div>
       </div>
       <div class="two">
