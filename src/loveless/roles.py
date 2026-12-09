@@ -27,7 +27,7 @@ from collections.abc import Sequence
 from pathlib import Path
 
 from sqlalchemy import delete as sa_delete      # 本模块有个同名仓储函数 delete()，别撞
-from sqlalchemy import select
+from sqlalchemy import select, update
 from sqlalchemy.dialects.sqlite import insert as sqlite_insert
 from sqlalchemy.orm import Session
 
@@ -267,6 +267,8 @@ def merge_update(role: Role, patch: dict) -> Role:
             v = clean_base_url(str(v))
         elif k in SECRET_FIELDS or k == "model":
             v = str(v).strip()
+        elif k == "llm_profile_id":
+            v = max(0, int(v))
         setattr(role, k, v)
     return role
 
@@ -325,6 +327,13 @@ def from_dict(name: str, d: dict) -> Role:
         base_url = clean_base_url(str(d.get("base_url") or ""))
     except ValueError:
         base_url = ""
+    # 所选配置按名字解析回 id（导出时按名字带，id 跨库不稳定）：查不到回落 0 = 跟随系统
+    # 默认——宽容到底，回灌一个指向已删配置的备份不该炸掉整批导入。
+    profile_id = 0
+    pname = str(d.get("llm_profile") or "").strip()
+    if pname:
+        from . import settings          # 函数内导入：settings 反手 import roles，顶层会转圈
+        profile_id = settings.id_by_name(pname) or 0
     return Role(
         name=str(name or ""),
         prompt=str(d.get("prompt") or ""),
@@ -342,9 +351,18 @@ def from_dict(name: str, d: dict) -> Role:
         max_turns=max_turns,
         memory=str(d.get("memory") or ""),
         base_url=base_url,
+        llm_profile_id=profile_id,
         auth_token=str(d.get("auth_token") or "").strip(),
         api_key=str(d.get("api_key") or "").strip(),
     )
+
+
+def _profile_name(pid: int) -> str:
+    """角色所选配置的名字（yaml 按**名字**带选择，id 跨库不稳定，回灌时未必对得上号）。
+    没选 / 指向的已删 → 空串，导出就整行省略 = 跟随默认。"""
+    from . import settings          # 函数内导入：settings 反手 import roles，顶层会转圈
+    p = settings.get(pid)
+    return p.name if p else ""
 
 
 def to_yaml(role: Role) -> str:
@@ -363,6 +381,12 @@ def to_yaml(role: Role) -> str:
         lines.insert(1, f"model: {role.model}")
     if role.effort:
         lines.insert(2, f"effort: {role.effort}")
+    # 所选的大模型配置与 max_turns 同一条往返标准：不写就等于导出→导入往返把选择清零，
+    # 角色会静默从所选配置改跟默认那条。按名字带（id 跨库不稳定）；指向已删 → 整行省略。
+    if role.llm_profile_id:
+        pname = _profile_name(role.llm_profile_id)
+        if pname:
+            lines.append(f"llm_profile: {pname}")
     if role.allowed_tools:
         lines.append("allowed_tools:")
         lines += [f"  - {t}" for t in role.allowed_tools]
@@ -515,6 +539,19 @@ def delete(name: str) -> bool:
     if hit:
         bus.meta_bump(_VERSION_KEY)
     return bool(hit)
+
+
+def detach_profile(s: Session, profile_id: int) -> int:
+    """删大模型配置时把还指着它的角色挪回「跟随默认」（llm_profile_id = 0）。
+
+    在调用方的事务里做，缓存版本号同事务推进——否则 registry() 缓存里还是旧 id。
+    返回挪了几个角色。
+    """
+    hit = s.execute(update(RoleRow).where(RoleRow.llm_profile_id == profile_id)
+                    .values(llm_profile_id=0)).rowcount
+    if hit:
+        bus.bump(s, _VERSION_KEY)
+    return hit
 
 
 def list_names() -> list[str]:

@@ -1,4 +1,5 @@
-import type { Message, ProbeResult, Role, RolePatch, Status, SystemLLM, SystemLLMPatch, WorkFile } from '../types'
+import type { LLMProfileList, LLMProfilePatch, LLMProfilePublic, Message, ProbeResult, Role, RolePatch, Status,
+  WorkFile } from '../types'
 
 // 后端地址：dev 走 vite 代理（BASE 留空即可），生产单独部署前端时设 .env 的 LOVELESS_API_ORIGIN。
 // 该变量由 vite.config.ts 的 define 注入成 __API_ORIGIN__ 常量——前端不直接读 LOVELESS_*，
@@ -41,12 +42,20 @@ export const api = {
   // 连通性测试用「表单当前值」测，不落库；name 为空或库里没这个名，后端就按 body 拼临时角色去测。
   probeRole: (body: RolePatch & { name?: string }) =>
     req<ProbeResult>('/api/roles/probe', { method: 'POST', body: JSON.stringify(body) }),
-  // 系统级大模型配置：角色留空的 model/effort/网关字段跟随这里。PUT 三态与 saveRole 一致。
-  llmSettings: () => req<SystemLLM>('/api/settings/llm'),
-  saveLLMSettings: (body: SystemLLMPatch) =>
-    req<SystemLLM>('/api/settings/llm', { method: 'PUT', body: JSON.stringify(body) }),
-  probeLLMSettings: (body: SystemLLMPatch) =>
-    req<ProbeResult>('/api/settings/llm/probe', { method: 'POST', body: JSON.stringify(body) }),
+  // 大模型配置（llm_profiles，可以有多条）：角色通过 llm_profile_id 选一条，0 = 默认那条。
+  // PUT 三态与 saveRole 一致：不传 = 保持，"" = 清空，非空 = 覆盖；探针把「表单当前值 +
+  // 库里已存值」拼起来测，一个字节都不落库。
+  llmProfiles: () => req<LLMProfileList>('/api/llm-profiles'),
+  createLLMProfile: (body: LLMProfilePatch) =>
+    req<LLMProfilePublic>('/api/llm-profiles', { method: 'POST', body: JSON.stringify(body) }),
+  updateLLMProfile: (pid: number, body: LLMProfilePatch) =>
+    req<LLMProfilePublic>('/api/llm-profiles/' + pid, { method: 'PUT', body: JSON.stringify(body) }),
+  deleteLLMProfile: (pid: number) =>
+    req<{ ok: boolean }>('/api/llm-profiles/' + pid, { method: 'DELETE' }),
+  setDefaultLLMProfile: (pid: number) =>
+    req<LLMProfilePublic>('/api/llm-profiles/' + pid + '/default', { method: 'POST' }),
+  probeLLMProfile: (pid: number, body: LLMProfilePatch) =>
+    req<ProbeResult>('/api/llm-profiles/' + pid + '/probe', { method: 'POST', body: JSON.stringify(body) }),
   wake: (name?: string, note?: string) => {
     const q = new URLSearchParams()
     if (name) q.set('name', name)

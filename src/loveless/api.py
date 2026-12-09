@@ -31,10 +31,10 @@ from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse, StreamingResponse
 
 from . import bus, config, roles, settings
-from .schemas import (Member, MessagesResponse, ProbeRequest, ProbeResult,
-                      ProbeSummary, ReadState, RoleNameResponse, RolePatch, RolesResponse,
-                      SayBody, SayResponse, SseHello, StatusResponse,
-                      SystemLLMPatch, SystemLLMPublic, WakeResponse, WorkdirResponse, WorkFile)
+from .schemas import (LLMProfile, LLMProfileList, LLMProfilePatch, LLMProfilePublic, Member, MessagesResponse,
+                      Ok, ProbeRequest, ProbeResult, ProbeSummary, ReadState, RoleNameResponse,
+                      RolePatch, RolesResponse, SayBody, SayResponse, SseHello, StatusResponse,
+                      WakeResponse, WorkdirResponse, WorkFile)
 
 
 def _rel(p: Path, root: Path) -> str:
@@ -114,11 +114,16 @@ def _scrub(role: roles.Role, text: str) -> str:
     return roles.mask_for(role, text)[:300]
 
 
+def _gw_word(p: LLMProfile) -> str:
+    """播报里的网关说法：只说配没配。"""
+    return "网关已配" if (p.base_url or p.auth_token or p.api_key) else "网关未配"
+
+
 def _candidate(name: str, patch: dict) -> roles.Role:
     """探针用的候选角色：已存角色是基线，body 覆盖上去；库里没有就凭空拼一个。
 
-    拼完按系统级配置补齐留空字段——探针的契约是「测真用的时候会是什么」，
-    角色留空的 model/网关在生效时本来就会继承系统级配置。
+    拼完按角色选的大模型配置补齐留空字段——探针的契约是「测真用的时候会是什么」，
+    角色留空的 model/网关在生效时本来就会继承所选配置。
     临时候选也给个占位 prompt：契约这么定，而且空 prompt 的角色在这套系统里没意义。
     """
     saved = roles.load(name) if name and roles.name_ok(name) else None
@@ -217,20 +222,23 @@ def create_app() -> FastAPI:
             r = roles.merge_update(roles.load(name) or roles.Role(name=name), body.model_dump())
             if not r.prompt.strip():
                 raise HTTPException(400, "prompt 不能为空")
+            if r.llm_profile_id and settings.get(r.llm_profile_id) is None:
+                raise HTTPException(400, f"没有 id={r.llm_profile_id} 的大模型配置，先在「大模型配置」里建一条")
             roles.save(r)         # 枚举/网关地址的校验在 roles.check_enums 里，落库前最后一道闸
         except HTTPException:
             raise
         except ValueError as e:                      # 非法 base_url、库里已有非法枚举
             raise HTTPException(400, str(e))
         # 播报只说「网关用谁的」，永不说配的是哪把钥匙。
+        eff = settings.effective_llm(r)
         if roles.has_credentials(r):
             gw = "已配独立网关"
-        elif settings.has_gateway():
-            gw = "跟随系统网关"
+        elif settings.has_gateway(r):
+            gw = "跟随配置网关"
         else:
             gw = "未配独立上游"
         bus.post(config.ROOM, config.SYSTEM_SENDER,
-                 f"角色包已更新：{r.name}（model={settings.effective_llm(r).model}, "
+                 f"角色包已更新：{r.name}（配置={eff.profile_name or '未配'}, model={eff.model}, "
                  f"wake_on={r.wake_on}, {gw}）",
                  "sys", {"role": name})
         return RoleNameResponse(name=r.name)
@@ -276,51 +284,88 @@ def create_app() -> FastAPI:
         res.setdefault("probed", _summary(cand))
         return ProbeResult.model_validate(res)
 
-    # ---- 系统级模型配置 ------------------------------------------
-    @app.get("/api/settings/llm", response_model=SystemLLMPublic)
-    def get_llm_settings() -> SystemLLMPublic:
-        """系统级大模型配置：角色留空的 model / effort / 网关字段跟随这里。
+    # ---- 系统级大模型配置（可以有多条，角色各自选一条）------------
+    @app.get("/api/llm-profiles", response_model=LLMProfileList)
+    def list_llm_profiles() -> LLMProfileList:
+        """全部大模型配置。角色的 llm_profile_id 选其中一条；0 = 系统默认那条。
 
-        密钥同样只给 `*_set` / `*_hint`，原文永不出现（SystemLLMPublic 的结构保证）。
+        密钥同样只给 `*_set` / `*_hint`，原文永不出现（LLMProfilePublic 的结构保证）。
         """
-        return settings.public_view()
+        return LLMProfileList(profiles=[settings.public(p) for p in settings.list_profiles()])
 
-    @app.put("/api/settings/llm", response_model=SystemLLMPublic)
-    def put_llm_settings(body: SystemLLMPatch) -> SystemLLMPublic:
-        """三态写（与角色 PUT 一致）：不传 = 保持，"" = 清空，非空 = 覆盖。"""
+    @app.post("/api/llm-profiles", response_model=LLMProfilePublic)
+    def create_llm_profile(body: LLMProfilePatch) -> LLMProfilePublic:
         try:
-            # apply_patch 里会清洗 base_url：非法地址（含密钥塞进 URL userinfo）在这就抛
-            llm = settings.apply_patch(settings.get(), body.model_dump())
-            settings.save(llm)
+            p = settings.create(body)
         except ValueError as e:
             raise HTTPException(400, str(e))
         # 播报只说「配没配」，永不说配的是哪把钥匙。
         bus.post(config.ROOM, config.SYSTEM_SENDER,
-                 f"系统级模型配置已更新：model={llm.model or '未配'}，"
-                 f"网关={'已配' if settings.has_gateway() else '未配'}", "sys")
-        return settings.public_view()
+                 f"大模型配置已新建：{p.name}（model={p.model or '未配'}，{_gw_word(p)}）", "sys")
+        return settings.public(p)
 
-    @app.post("/api/settings/llm/probe", response_model=ProbeResult)
-    def probe_llm_settings(body: SystemLLMPatch) -> ProbeResult:
-        """连通性测试系统级配置：库里已存值 + 表单当前值拼成候选去测，一个字节都不落库。
-
-        与角色探针同一套判定、脱敏与「同时候测一个」限制（busy 键是 "(系统)"）。
-        """
+    @app.put("/api/llm-profiles/{pid}", response_model=LLMProfilePublic)
+    def update_llm_profile(pid: int, body: LLMProfilePatch) -> LLMProfilePublic:
+        """三态写（与角色 PUT 一致）：不传 = 保持，"" = 清空，非空 = 覆盖。"""
         try:
-            llm = settings.apply_patch(settings.get(), body.model_dump())   # base_url 在这清洗
+            p = settings.update(pid, body)           # base_url 在 apply 里清洗
+        except KeyError:
+            raise HTTPException(404, "no such llm profile")
+        except ValueError as e:
+            raise HTTPException(400, str(e))
+        bus.post(config.ROOM, config.SYSTEM_SENDER,
+                 f"大模型配置已更新：{p.name}（model={p.model or '未配'}，{_gw_word(p)}）", "sys")
+        return settings.public(p)
+
+    @app.delete("/api/llm-profiles/{pid}", response_model=Ok)
+    def delete_llm_profile(pid: int) -> Ok:
+        stored = settings.get(pid)           # 预检只为拿播报要的名字
+        if stored is None:
+            raise HTTPException(404, "no such llm profile")
+        try:
+            settings.delete(pid)             # 内部会重查：行没了抛 KeyError
+        except KeyError:
+            # get→delete 两步之间可能被并发的 DELETE 抢先删掉（同步端点跑线程池，可重叠）；
+            # 与 update / set_default 同一契约回 404，漏了这句 FastAPI 就兜成 500
+            raise HTTPException(404, "no such llm profile")
+        bus.post(config.ROOM, config.SYSTEM_SENDER,
+                 f"大模型配置已删除：{stored.name}（引用它的角色已改回跟随默认）", "sys")
+        return Ok()
+
+    @app.post("/api/llm-profiles/{pid}/default", response_model=LLMProfilePublic)
+    def set_default_llm_profile(pid: int) -> LLMProfilePublic:
+        try:
+            p = settings.set_default(pid)
+        except KeyError:
+            raise HTTPException(404, "no such llm profile")
+        bus.post(config.ROOM, config.SYSTEM_SENDER, f"系统默认大模型配置已切换为：{p.name}", "sys")
+        return settings.public(p)
+
+    @app.post("/api/llm-profiles/{pid}/probe", response_model=ProbeResult)
+    def probe_llm_profile(pid: int, body: LLMProfilePatch) -> ProbeResult:
+        """连通性测试某条配置：库里已存值 + 表单当前值拼成候选去测，一个字节都不落库。
+
+        与角色探针同一套判定、脱敏与「同时候测一个」限制（busy 键按配置 id 区分）。
+        """
+        stored = settings.get(pid)
+        if stored is None:
+            raise HTTPException(404, "no such llm profile")
+        try:
+            p = settings.preview(stored, body.model_dump())     # base_url 在这清洗
         except ValueError as e:
             raise HTTPException(400, str(e))
         # 候选直接按「表单保存后会是什么」拼：清空的字段就是空（model/effort 只兜 config 默认），
         # 不许再走 resolved_role 把库里旧值填回来——那会测出与保存后行为相反的结论。
-        cand = roles.Role(name="(系统)", prompt="连通性测试占位").model_copy(update={
-            "model": llm.model or config.DEFAULT_MODEL,
-            "effort": llm.effort or config.DEFAULT_EFFORT,
-            "base_url": llm.base_url, "auth_token": llm.auth_token, "api_key": llm.api_key,
+        cand = roles.Role(name=f"(配置 {p.name})", prompt="连通性测试占位").model_copy(update={
+            "model": p.model or config.DEFAULT_MODEL,
+            "effort": p.effort or config.DEFAULT_EFFORT,
+            "base_url": p.base_url, "auth_token": p.auth_token, "api_key": p.api_key,
         })
+        key = f"(配置 {pid})"
         with _PROBE_LOCK:
-            if "(系统)" in _PROBE_BUSY:
+            if key in _PROBE_BUSY:
                 return _probe_failed(cand, f"已有一个测试在跑（最长 {config.PROBE_TIMEOUT:.0f}s），等它结束再点。")
-            _PROBE_BUSY.add("(系统)")
+            _PROBE_BUSY.add(key)
         try:
             from . import probe as probe_mod         # 懒加载：只有点测试按钮才需要它
             res = probe_mod.probe(cand, resolve=False)
@@ -329,7 +374,7 @@ def create_app() -> FastAPI:
                    "detail": f"探针没能跑起来：{type(e).__name__} {e}", "checked_at": bus.now_iso()}
         finally:
             with _PROBE_LOCK:
-                _PROBE_BUSY.discard("(系统)")
+                _PROBE_BUSY.discard(key)
         res["detail"] = _scrub(cand, str(res.get("detail", "")))
         res.setdefault("probed", _summary(cand))
         return ProbeResult.model_validate(res)

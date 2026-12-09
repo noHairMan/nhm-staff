@@ -19,7 +19,7 @@ export interface Message {
   seq: number
 }
 
-// 读方向的角色视图 = 后端 roles.public_dict()：19 个键 + 列表接口附加的 cursor_seen。
+// 读方向的角色视图 = 后端 roles.public_dict()：20 个键 + 列表接口附加的 cursor_seen。
 // 密钥**永不**出现在这里，只有「配没配 + 尾 4 位」两个展示字段；别在这里加 auth_token /
 // api_key 原文（要写给后端就用下面的 RolePatch）。
 export type WakeOn = '@me' | '*' | 'off'
@@ -41,6 +41,9 @@ export interface Role {
   max_turns: number
   memory: string
   base_url: string
+  // 选用的系统级大模型配置（llm_profiles 的 id）：0 = 跟随系统默认那条；指向的 id 已删
+  // 也由后端回落默认。选择与直配并存——角色自己填的字段仍逐字段覆盖所选配置。
+  llm_profile_id: number
   auth_token_set: boolean
   auth_token_hint: string
   api_key_set: boolean
@@ -68,11 +71,16 @@ export interface RolePatch {
   base_url?: string
   auth_token?: string
   api_key?: string
+  // 数字走「等值 = 无操作」，没有密钥那种「不传 = 保持」的顾虑；ge=0 由后端再拦一次。
+  llm_profile_id?: number
 }
 
-// 系统级大模型配置（GET/PUT /api/settings/llm）：角色的 model / effort / base_url /
-// auth_token / api_key 留空时逐字段跟随这里。密钥同样只回「配没配 + 尾 4 位」。
-export interface SystemLLM {
+// 一条系统级大模型配置的对外视图（GET /api/llm-profiles）：密钥只回「配没配 + 尾 4 位」，
+// 原文永不出现（与 Role 同一条规矩）。角色通过 llm_profile_id 选其中一条。
+export interface LLMProfilePublic {
+  id: number
+  name: string
+  is_default: boolean
   model: string
   effort: string
   base_url: string
@@ -83,14 +91,21 @@ export interface SystemLLM {
   updated: string
 }
 
-// PUT /api/settings/llm 与 POST /api/settings/llm/probe 的请求体，三态与 RolePatch 一致：
-// 不传（undefined）= 保持原值，传 "" = 清空，传非空 = 覆盖。
-export interface SystemLLMPatch {
+// POST/PUT /api/llm-profiles 与 POST /api/llm-profiles/{id}/probe 的请求体，
+// 三态与 RolePatch 一致：不传（undefined）= 保持原值，传 "" = 清空，传非空 = 覆盖。
+// name 新建时必填（缺失 400），更新时传空串会被拒（400）。
+export interface LLMProfilePatch {
+  name?: string
   model?: string
   effort?: string
   base_url?: string
   auth_token?: string
   api_key?: string
+}
+
+// GET /api/llm-profiles 的响应体。
+export interface LLMProfileList {
+  profiles: LLMProfilePublic[]
 }
 
 // stage 取值：ok | limited | auth | model | http | tls | timeout | dns | connect | invalid | cli

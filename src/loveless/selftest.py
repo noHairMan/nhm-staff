@@ -458,8 +458,9 @@ def t_hand_written_list_column_is_parsed() -> None:
 def t_public_dict_contract_keys() -> None:
     """前端按这份键集渲染角色页：加字段要同步改 types.ts，别偷偷漏。"""
     want = ["allowed_tools", "api_key_hint", "api_key_set", "auth_token_hint", "auth_token_set",
-            "auto_start", "backstory", "base_url", "effort", "goal", "max_turns", "mcp_config",
-            "memory", "model", "name", "permission_mode", "plugin_dirs", "prompt", "wake_on"]
+            "auto_start", "backstory", "base_url", "effort", "goal", "llm_profile_id",
+            "max_turns", "mcp_config", "memory", "model", "name", "permission_mode",
+            "plugin_dirs", "prompt", "wake_on"]
     got = sorted(roles.public_dict(_role()).keys())
     assert got == want, f"出接口的键集变了：多 {set(got) - set(want)} 少 {set(want) - set(got)}"
 
@@ -622,149 +623,309 @@ def t_runtime_env_overrides_only_filled_fields() -> None:
 # ------------------------------------------------------- 系统级大模型配置
 
 
-def _wipe_llm() -> None:
+def _wipe_profiles() -> None:
+    """清空 llm_profiles：配置用例之间必须互不污染（多行表，不再只有一行）。"""
     with db.tx() as s:
-        s.execute(sa_delete(models.SystemLLMRow))
+        s.execute(sa_delete(models.LLMProfileRow))
 
 
 def t_settings_api_three_state_and_400() -> None:
-    """PUT /api/settings/llm 的接口契约（TestClient 直打）：三态、400 中文、密钥永不外泄。
+    """llm-profiles 六端点的接口契约（TestClient 直打）：name 必填、三态、400/404、密钥永不外泄。
 
-    重点咬 apply_patch 必须呆在 400 的 try 里：它自己会清洗 base_url，
-    挪到 try 外非法地址就从 400 变 500（冒烟抓到过一次）。
+    重点咬 settings.update 必须呆在 400 的 try 里：它自己会清洗 base_url，
+    挪到 try 外非法地址就从 400 变 500（老端点冒烟抓到过一次）。
     """
-    _wipe_llm()
+    _wipe_profiles()
     from fastapi.testclient import TestClient
 
     from . import api as api_mod
     client = TestClient(api_mod.create_app())
-    r = client.put("/api/settings/llm", json={"base_url": "gw.example.com"})
+    # name 必填：缺名字 400 一句中文，库里也不该多出半条
+    r = client.post("/api/llm-profiles", json={"model": "SYS-M9"})
+    assert r.status_code == 400 and "新建大模型配置必须给名字" in r.json()["detail"], r.text
+    assert _row_count(models.LLMProfileRow) == 0, "被拒的新建不该留下半条配置"
+    # 非法 base_url 也要 400 而不是 500（create 里的清洗在 ValueError 的捕获范围内）
+    r = client.post("/api/llm-profiles", json={"name": "坏地址", "base_url": "gw.example.com"})
     assert r.status_code == 400 and "http" in r.json()["detail"], r.text
-    r = client.put("/api/settings/llm", json={"model": "SYS-M9", "effort": "xhigh",
-                                              "base_url": "https://sysgw.test/", "auth_token": FAKE_TOKEN})
+    assert _row_count(models.LLMProfileRow) == 0, "地址非法的新建不该落库"
+    # 建一条：响应里密钥只有 *_set/*_hint，原文不出现
+    r = client.post("/api/llm-profiles", json={"name": "主力", "model": "SYS-M9", "effort": "xhigh",
+                                               "base_url": "https://sysgw.test/",
+                                               "auth_token": FAKE_TOKEN})
     assert r.status_code == 200, r.text
     d = r.json()
-    assert (d["model"], d["effort"]) == ("SYS-M9", "xhigh"), d
+    pid = d["id"]
+    assert (d["name"], d["model"], d["effort"]) == ("主力", "SYS-M9", "xhigh"), d
+    assert d["base_url"] == "https://sysgw.test", d            # 入口顺手清洗掉尾斜杠
+    assert d["is_default"] is True, "库里第一条必须自动成为默认"
     assert d["auth_token_set"] is True and d["auth_token_hint"] == FAKE_TOKEN[-4:], d
     assert "auth_token" not in d and FAKE_TOKEN not in r.text, "响应泄了密钥原文"
-    r = client.put("/api/settings/llm", json={"effort": "low"})        # 不传 = 保持
+    # PUT 三态之一：不传 = 保持
+    r = client.put(f"/api/llm-profiles/{pid}", json={"effort": "low"})
     d = r.json()
     assert (d["model"], d["effort"]) == ("SYS-M9", "low"), d
     assert d["auth_token_set"] is True, "没传的密钥键要保持"
-    r = client.put("/api/settings/llm", json={"auth_token": ""})       # 空串 = 清空
-    assert r.json()["auth_token_set"] is False, "空串要清空"
+    # PUT 三态之二：空串 = 清空
+    r = client.put(f"/api/llm-profiles/{pid}", json={"auth_token": ""})
+    d = r.json()
+    assert d["auth_token_set"] is False, "空串要清空，否则用户点不掉旧密钥"
+    assert d["model"] == "SYS-M9", "没传的键被误动了"
+    # PUT 三态之三：非空 = 覆盖
+    assert client.put(f"/api/llm-profiles/{pid}", json={"model": "NEXT-1"}).json()["model"] == "NEXT-1"
+    # PUT 不存在的 pid → 404；DELETE 不存在的 pid → 404；default 一样 404
+    assert client.put("/api/llm-profiles/9999", json={"model": "x"}).status_code == 404
+    assert client.delete("/api/llm-profiles/9999").status_code == 404
+    assert client.post("/api/llm-profiles/9999/default").status_code == 404
+    # DELETE 的竞态窗：get 预检通过之后行才被并发的 DELETE 删掉（settings.delete 重查抛
+    # KeyError）——必须映射成 404 与 update / set_default 同契约，漏了 except 就是 500
+    def _raced_away(p: int) -> None:
+        raise KeyError(p)
+
+    with _stub(settings, "delete", _raced_away):
+        r = client.delete(f"/api/llm-profiles/{pid}")
+    assert r.status_code == 404, f"竞态删除回的是 {r.status_code}：{r.text}"
+    names = [p["name"] for p in client.get("/api/llm-profiles").json()["profiles"]]
+    assert "主力" in names, "竞态桩不该真删掉那条配置"
+    # 重名：把一条 PUT 成另一条的名字 → 400 且指名「同名」
+    client.post("/api/llm-profiles", json={"name": "备用"})
+    assert len(client.get("/api/llm-profiles").json()["profiles"]) == 2
+    r = client.put(f"/api/llm-profiles/{pid}", json={"name": "备用"})
+    assert r.status_code == 400 and "同名" in r.json()["detail"], r.text
+    # 群播报只说配没配，永不说钥匙
     blob = "".join(m.body for m in bus.history(config.ROOM, limit=20))
     assert FAKE_TOKEN not in blob, "群播报泄了密钥"
-    _wipe_llm()
+    _wipe_profiles()
 
 
 def t_settings_probe_endpoint_tests_the_form_not_the_db() -> None:
-    """系统探针测的是「表单保存后会是什么」：表单清空的字段不许被库里旧值偷偷还原。"""
-    _wipe_llm()
-    settings.save(settings.SystemLLM(model="SYS-M9", base_url="https://stored.test",
-                                     auth_token=FAKE_TOKEN))
+    """配置探针测的是「表单保存后会是什么」：表单清空的字段不许被库里旧值偷偷还原。
+
+    探针端点必须真把请求发出去（不是永远 invalid 的假闸）：对本地保留端口打一次，
+    连接当场被拒、停在 connect 阶段（t_probe_post_signature 同款手法，不联网）。
+    """
+    _wipe_profiles()
     from fastapi.testclient import TestClient
 
     from . import api as api_mod, probe
     client = TestClient(api_mod.create_app())
+    r = client.post("/api/llm-profiles", json={"name": "探针对象", "model": "SYS-M9",
+                                               "base_url": "http://127.0.0.1:9",
+                                               "auth_token": FAKE_TOKEN})
+    pid = r.json()["id"]
+    # 表单没给 patch = 按库里存值测：请求真打到保留端口、在 connect 阶段收口
+    res = client.post(f"/api/llm-profiles/{pid}/probe", json={}).json()
+    assert res["ok"] is False and res["stage"] == "connect", res
+    assert res["probed"]["base_url"] == "http://127.0.0.1:9", res["probed"]
+    # 表单把网关清空：结论必须按表单（保存后网关没了），一发请求都不许打向旧地址
     stub = _stub_post(status=200, text="{}")
     with _no_global_gateway(), _stub(probe, "_post", stub):
-        res = client.post("/api/settings/llm/probe", json={"base_url": ""}).json()
+        res2 = client.post(f"/api/llm-profiles/{pid}/probe", json={"base_url": ""}).json()
     assert stub.calls == [], f"表单清空了网关，探针却拿库里的旧地址打了请求：{stub.calls}"
-    assert (res["ok"], res["stage"]) == (False, "invalid"), res
+    assert (res2["ok"], res2["stage"]) == (False, "invalid"), res2
+    assert res2["probed"]["base_url"] == "", res2["probed"]
     # 反证：表单真填了地址就照表单测，清了模型就兜 config 默认
     stub2 = _stub_post(status=200, text="{}")
     with _no_global_gateway(), _stub(probe, "_post", stub2):
-        res2 = client.post("/api/settings/llm/probe",
+        res3 = client.post(f"/api/llm-profiles/{pid}/probe",
                            json={"base_url": "https://form.test", "model": ""}).json()
     assert stub2.calls[0]["url"] == "https://form.test/v1/messages", stub2.calls
     assert stub2.calls[0]["body"]["model"] == config.DEFAULT_MODEL, stub2.calls
-    assert res2["probed"]["base_url"] == "https://form.test", res2["probed"]
-    _wipe_llm()
+    assert res3["probed"]["base_url"] == "https://form.test", res3["probed"]
+    # pid 不存在 → 404
+    assert client.post("/api/llm-profiles/9999/probe", json={}).status_code == 404
+    _wipe_profiles()
 
 
-def t_system_llm_fields_and_columns_stay_in_sync() -> None:
-    """SystemLLM 的字段与 system_llm 表的列对齐：加字段漏加列当场咬人。"""
-    cols = set(models.SystemLLMRow.__table__.columns.keys())
-    assert cols == set(schemas.SystemLLM.model_fields) | {"id", "updated"}, cols
+def t_llm_profile_fields_and_columns_stay_in_sync() -> None:
+    """LLMProfile 的字段与 llm_profiles 表的列对齐：加字段漏加列当场咬人。
+
+    LLMProfile 自带 id / name / is_default / updated，列集合就是字段集合，不再需要并集补课。
+    """
+    cols = set(models.LLMProfileRow.__table__.columns.keys())
+    assert cols == set(schemas.LLMProfile.model_fields), cols
 
 
-def t_system_llm_patch_three_state() -> None:
-    """PUT 的三态在系统级一个字不差：不传=保持，""=清空，传值=覆盖；未知键丢弃。"""
-    _wipe_llm()
-    llm = settings.SystemLLM(model="Fast", effort="medium", base_url="https://old.test",
-                             auth_token="tok-old-123456", api_key="")
-    settings.apply_patch(llm, {"model": None, "base_url": "https://new.test/",
+def t_llm_profile_patch_three_state() -> None:
+    """配置 patch 的三态（preview 试套，不落库）：不传=保持，""=清空，传值=覆盖；未知键丢弃。"""
+    p = schemas.LLMProfile(model="Fast", effort="medium", base_url="https://old.test",
+                           auth_token="tok-old-123456", api_key="")
+    out = settings.preview(p, {"model": None, "base_url": "https://new.test/",
                                "auth_token": "", "不认识的字段": "x"})
-    assert llm.model == "Fast", llm.model                      # None 保持原值
-    assert llm.base_url == "https://new.test", llm.base_url    # 覆盖 + 顺手清洗
-    assert llm.auth_token == "", "传空串必须清空"
-    assert llm.api_key == "", "没传的键被误动了"
-    assert not hasattr(llm, "不认识的字段")
-    settings.apply_patch(llm, {"api_key": "  sk-new-999999  "})
-    assert llm.api_key == "sk-new-999999", repr(llm.api_key)
-    _wipe_llm()
+    assert out.model == "Fast", out.model                      # None 保持原值
+    assert out.base_url == "https://new.test", out.base_url    # 覆盖 + 顺手清洗
+    assert out.auth_token == "", "传空串必须清空"
+    assert out.api_key == "", "没传的键被误动了"
+    assert p.model == "Fast" and p.base_url == "https://old.test", "preview 不许动原对象"
+    assert not hasattr(out, "不认识的字段")
+    # base_url 清洗与角色同口径：去首尾空白与尾斜杠，协议大小写不敏感
+    out = settings.preview(p, {"base_url": "  HTTPS://GW.Test/x//  "})
+    assert out.base_url == "HTTPS://GW.Test/x", out.base_url
+    # model / effort / 密钥 trim
+    out = settings.preview(p, {"model": "  Trim-M  ", "effort": "  high  ",
+                               "api_key": "  sk-new-999999  "})
+    assert (out.model, out.effort) == ("Trim-M", "high"), (out.model, out.effort)
+    assert out.api_key == "sk-new-999999", repr(out.api_key)
+    # 名字单独校验：空白名字被拒，配置不许变成无名氏
+    try:
+        settings.preview(p, {"name": "   "})
+    except ValueError:
+        pass
+    else:
+        raise AssertionError("配置的名字不能被清成空白")
 
 
-def t_system_llm_roundtrip_hides_secrets() -> None:
-    """系统级配置整行往返 + 出接口脱敏：密钥原文永不出现，只有配没配 + 尾 4 位。"""
-    _wipe_llm()
-    assert settings.get() == settings.SystemLLM(), "全新库里系统配置必须全空"
-    assert settings.has_gateway() is False
-    settings.save(settings.SystemLLM(model="Ultimate", effort="high",
-                                     base_url="https://sysgw.test/",
-                                     auth_token=FAKE_TOKEN, api_key=FAKE_KEY))
-    back = settings.get()
-    assert (back.model, back.effort) == ("Ultimate", "high"), back
-    assert back.base_url == "https://sysgw.test", back.base_url          # save 洗掉尾斜杠
-    assert (back.auth_token, back.api_key) == (FAKE_TOKEN, FAKE_KEY), back
-    view = settings.public_view().model_dump()
+def t_llm_profile_roundtrip_hides_secrets() -> None:
+    """配置整行往返（create / get / update / public）：密钥原文只住库里，出接口只有配没配 + 尾 4 位。"""
+    _wipe_profiles()
+    assert settings.default_profile() is None, "全新库里必须一条配置都没有"
+    p = settings.create({"name": "主力", "model": "Ultimate", "effort": "high",
+                         "base_url": "https://sysgw.test/",
+                         "auth_token": FAKE_TOKEN, "api_key": FAKE_KEY})
+    assert p.is_default is True, "库里第一条必须自动成为默认"
+    assert p.base_url == "https://sysgw.test", p.base_url        # create 顺手洗掉尾斜杠
+    back = settings.get(p.id)
+    assert back is not None
+    assert (back.auth_token, back.api_key) == (FAKE_TOKEN, FAKE_KEY), back   # 原文只在库里
+    view = settings.public(back).model_dump()
     assert "auth_token" not in view and "api_key" not in view, sorted(view)
     assert (view["auth_token_set"], view["auth_token_hint"]) == (True, FAKE_TOKEN[-4:]), view
     assert (view["api_key_set"], view["api_key_hint"]) == (True, FAKE_KEY[-4:]), view
     assert view["updated"], view
-    _wipe_llm()
-    assert settings.get() == settings.SystemLLM(), "清空后必须是全空记录"
-    assert settings.has_gateway() is False
+    upd = settings.update(p.id, {"effort": "low", "auth_token": ""})
+    assert (upd.model, upd.effort) == ("Ultimate", "low"), upd   # 不传 = 保持
+    assert upd.auth_token == "" and upd.api_key == FAKE_KEY, upd  # 空串清空，没传的保持
+    view2 = settings.public(upd).model_dump()
+    assert (view2["auth_token_set"], view2["api_key_set"]) == (False, True), view2
+    _wipe_profiles()
+    assert settings.default_profile() is None, "清空后必须一条不剩"
 
 
-def t_role_inherits_system_llm() -> None:
-    """解析链逐格硬编码：角色 → 系统 → 兜底，三段谁补谁、谁覆盖谁。"""
-    _wipe_llm()
+def t_llm_profile_default_lifecycle() -> None:
+    """默认标记的完整生命周期：首条自动默认、后来者不抢、set_default 互斥切换、删除顺延。"""
+    _wipe_profiles()
+    a = settings.create({"name": "甲", "model": "M-A"})
+    assert a.is_default is True, "库里第一条必须自动成为默认"
+    b = settings.create({"name": "乙", "model": "M-B"})
+    c = settings.create({"name": "丙", "model": "M-C"})
+    assert (b.is_default, c.is_default) == (False, False), "后来的配置不许抢默认"
+    got = settings.default_profile()
+    assert got is not None and got.id == a.id, f"默认应是甲，实际 {got}"
+    # set_default：同一事务里先清后设，全库恰好一条为真
+    settings.set_default(c.id)
+    flags = [(p.id, p.is_default) for p in settings.list_profiles()]
+    assert flags == [(a.id, False), (b.id, False), (c.id, True)], flags
+    # 删非默认：默认原地不动
+    settings.delete(b.id)
+    flags = {p.id: p.is_default for p in settings.list_profiles()}
+    assert flags[a.id] is False and flags[c.id] is True, f"删非默认不该动默认：{flags}"
+    # 删默认：顺延给剩下第一条（排序 is_default desc, id，即 id 最小的活口）
+    settings.delete(c.id)
+    flags = [(p.id, p.is_default) for p in settings.list_profiles()]
+    assert flags == [(a.id, True)], f"删默认后必须顺延出恰好一条：{flags}"
+    assert settings.default_profile().id == a.id, "default_profile 要跟顺延后的那条一致"
+    # id_by_name：查名给 id；查不到给 None（cli 的 --llm 靠它报「没有这条配置」）
+    assert settings.id_by_name("甲") == a.id, settings.id_by_name("甲")
+    assert settings.id_by_name("  甲  ") == a.id, "查名要容忍首尾空白"
+    assert settings.id_by_name("查无此配置") is None, "查不到必须给 None，不能给 0 或抛错"
+    _wipe_profiles()
+    assert settings.default_profile() is None, "清空后不许剩默认"
+
+
+def t_llm_profile_delete_detaches_roles() -> None:
+    """删配置时把还指着它的角色挪回 0：角色跟着默认走，角色缓存也要看见新值。"""
+    _wipe_profiles()
+    keep = settings.create({"name": "主力", "model": "KEEP-9", "base_url": "https://keep.test"})
+    gone = settings.create({"name": "要删的", "model": "GONE-9", "base_url": "https://gone.test",
+                            "auth_token": FAKE_TOKEN})
+    roles.save(_role(name="dev", model="", effort="", llm_profile_id=gone.id))
+    assert roles.load("dev").llm_profile_id == gone.id, "前置没铺好：角色没指向要删的配置"
+    settings.delete(gone.id)
+    back = roles.load("dev")
+    assert back.llm_profile_id == 0, f"引用角色没被挪回跟随默认：llm_profile_id={back.llm_profile_id}"
+    eff = settings.effective_llm(back)
+    assert (eff.profile_id, eff.model) == (keep.id, "KEEP-9"), eff
+    assert eff.base_url == "https://keep.test", eff
+    assert eff.auth_token == "", "已删配置的密钥不许残留在生效值里"
+    # detach_profile 与缓存版本号同事务推进：registry() 里不许还是旧 id
+    assert roles.get("dev").llm_profile_id == 0, "删配置没推进角色缓存版本号，registry 还是旧引用"
+    _wipe_profiles()
+
+
+def t_role_put_rejects_missing_profile() -> None:
+    """PUT /api/roles 指向不存在的配置必须 400 指名道姓，不许静默存一个死引用。"""
+    roles.save(_role(name="dev"))
+    c = _client()
+    r = c.put("/api/roles/dev", json={"prompt": "还在", "llm_profile_id": 4321})
+    assert r.status_code == 400 and "大模型配置" in r.json()["detail"], r.text
+    assert roles.load("dev").llm_profile_id == 0, "被拒的 PUT 不许把死引用写进库"
+    # 指向真实存在的配置就放行；0 = 跟随默认，同样放行
+    p = settings.create({"name": "主力", "model": "OK-9"})
+    ok = c.put("/api/roles/dev", json={"prompt": "还在", "llm_profile_id": p.id})
+    assert ok.status_code == 200 and roles.load("dev").llm_profile_id == p.id, ok.text
+    ok0 = c.put("/api/roles/dev", json={"prompt": "还在", "llm_profile_id": 0})
+    assert ok0.status_code == 200 and roles.load("dev").llm_profile_id == 0, ok0.text
+    _wipe_profiles()
+
+
+def t_role_follows_selected_profile() -> None:
+    """解析链逐格硬编码：角色 → 所选配置（0 / 失效 → 默认那条）→ 兜底，谁补谁、谁覆盖谁。"""
+    _wipe_profiles()
     plain = _role(name="plain", model="", effort="")
     eff = settings.effective_llm(plain)
     assert (eff.model, eff.effort) == (config.DEFAULT_MODEL, config.DEFAULT_EFFORT), eff
     assert (eff.base_url, eff.auth_token, eff.api_key) == ("", "", ""), eff
+    assert (eff.profile_id, eff.profile_name) == (0, ""), eff     # 一条配置都没有
 
-    settings.save(settings.SystemLLM(model="SYS-MODEL-9", effort="xhigh",
-                                     base_url="https://sysgw.test", auth_token=FAKE_TOKEN))
-    eff = settings.effective_llm(plain)
-    assert (eff.model, eff.effort) == ("SYS-MODEL-9", "xhigh"), eff       # 跟随系统
+    first = settings.create({"name": "主力", "model": "SYS-MODEL-9", "effort": "xhigh",
+                             "base_url": "https://sysgw.test", "auth_token": FAKE_TOKEN})
+    second = settings.create({"name": "备用", "model": "BACKUP-1", "effort": "low",
+                              "base_url": "https://backup.test", "api_key": FAKE_KEY})
+    assert first.is_default is True and second.is_default is False, "首条默认，后来的不抢"
+
+    eff = settings.effective_llm(plain)                     # llm_profile_id=0 → 默认那条
+    assert (eff.model, eff.effort) == ("SYS-MODEL-9", "xhigh"), eff
     assert (eff.base_url, eff.auth_token, eff.api_key) == \
         ("https://sysgw.test", FAKE_TOKEN, ""), eff
+    assert (eff.profile_id, eff.profile_name) == (first.id, "主力"), eff
 
-    own = _role(name="own", model="OWN-MODEL", effort="low",
-                base_url="https://own.test", api_key=FAKE_KEY)
-    eff = settings.effective_llm(own)
-    assert (eff.model, eff.effort) == ("OWN-MODEL", "low"), eff           # 角色覆盖
+    chosen = _role(name="chosen", model="", effort="", llm_profile_id=second.id)
+    eff = settings.effective_llm(chosen)                    # 显式选第二条 → 跟第二条
+    assert (eff.model, eff.effort) == ("BACKUP-1", "low"), eff
     assert (eff.base_url, eff.auth_token, eff.api_key) == \
-        ("https://own.test", FAKE_TOKEN, FAKE_KEY), eff                   # 角色留空的补系统的
+        ("https://backup.test", "", FAKE_KEY), eff
+    assert (eff.profile_id, eff.profile_name) == (second.id, "备用"), eff
 
-    # runtime_env 吃解析后的副本：系统网关注入环境；两级都没配的密钥不许出现
+    broken = _role(name="broken", model="", effort="", llm_profile_id=99999)
+    eff = settings.effective_llm(broken)                    # 指向的 id 不存在 → 回落默认
+    assert (eff.model, eff.profile_id) == ("SYS-MODEL-9", first.id), eff
+
+    own = _role(name="own", model="OWN-MODEL", effort="", llm_profile_id=second.id,
+                auth_token=FAKE_TOKEN)
+    eff = settings.effective_llm(own)
+    assert (eff.model, eff.effort) == ("OWN-MODEL", "low"), eff           # 自己填的 model 覆盖
+    assert (eff.base_url, eff.api_key) == ("https://backup.test", FAKE_KEY), eff  # 留空的逐字段跟随
+    assert eff.auth_token == FAKE_TOKEN, eff                              # 自己填的 token 覆盖
+
+    # runtime_env 吃解析后的副本：所选配置的网关注入环境；没配的密钥不许出现
     env = roles.runtime_env(settings.resolved_role(plain), {"PATH": "/usr/bin"})
     assert env["ANTHROPIC_BASE_URL"] == "https://sysgw.test", env
     assert env["ANTHROPIC_AUTH_TOKEN"] == FAKE_TOKEN, env
     assert "ANTHROPIC_API_KEY" not in env, env
     assert env["PATH"] == "/usr/bin", "没动的键要被原样透传"
-    _wipe_llm()
+    env2 = roles.runtime_env(settings.resolved_role(chosen), {"PATH": "/usr/bin"})
+    assert env2["ANTHROPIC_BASE_URL"] == "https://backup.test", env2
+    assert env2["ANTHROPIC_API_KEY"] == FAKE_KEY, env2
+    assert "ANTHROPIC_AUTH_TOKEN" not in env2, env2
+    _wipe_profiles()
 
 
 def t_worker_args_use_effective_llm() -> None:
     """worker 拼的命令行与环境吃解析后的配置：--model 永远非空，网关按生效值注入。"""
-    _wipe_llm()
+    _wipe_profiles()
     from . import worker
-    settings.save(settings.SystemLLM(model="SYS-MODEL-9", effort="high",
-                                     base_url="https://sysgw.test", auth_token=FAKE_TOKEN))
+    p = settings.create({"name": "主力", "model": "SYS-MODEL-9", "effort": "high",
+                         "base_url": "https://sysgw.test", "auth_token": FAKE_TOKEN})
+    assert p.is_default is True, "库里第一条必须自动成为默认"
     role = _role(name="dev", model="", effort="")
     args = worker._build_args(role, settings.effective_llm(role), [], "")
     assert args[args.index("--model") + 1] == "SYS-MODEL-9", args
@@ -774,19 +935,19 @@ def t_worker_args_use_effective_llm() -> None:
     env = roles.runtime_env(settings.resolved_role(role), {"PATH": "/usr/bin"})
     assert env["ANTHROPIC_BASE_URL"] == "https://sysgw.test", env
     assert env["ANTHROPIC_AUTH_TOKEN"] == FAKE_TOKEN, env
-    _wipe_llm()
+    _wipe_profiles()
 
 
 def t_worker_failure_masks_effective_secrets() -> None:
-    """失败播报/turns.error 的脱敏名单必须含**生效**密钥：角色留空 + 系统级密钥回显时不许漏原文。
+    """失败播报/turns.error 的脱敏名单必须含**生效**密钥：角色留空 + 配置密钥回显时不许漏原文。
 
-    角色密钥留空时它的生效密钥来自 system_llm（只存在库里，不在进程环境），
+    角色密钥留空时它的生效密钥来自所选的大模型配置（只存在库里，不在进程环境），
     mask_for(role, ...) 的名单盖不住它——变异：把名单改回 role-only，本条必 FAIL。
     """
-    _wipe_llm()
+    _wipe_profiles()
     from . import worker
-    settings.save(settings.SystemLLM(base_url="https://sysgw.test", auth_token=FAKE_TOKEN))
-    roles.save(_role(name="dev", model="", effort=""))        # 密钥留空 = 跟随系统
+    settings.create({"name": "网关", "base_url": "https://sysgw.test", "auth_token": FAKE_TOKEN})
+    roles.save(_role(name="dev", model="", effort=""))        # 密钥留空 = 跟随配置
     bus.post(config.ROOM, "老板", "开工", "msg", {"human": True})
     err_body = json.dumps({"type": "result", "is_error": True, "session_id": "s1",
                            "result": f"upstream rejected credential {FAKE_TOKEN}"})
@@ -805,29 +966,44 @@ def t_worker_failure_masks_effective_secrets() -> None:
     blob2 = " | ".join(errs)
     assert FAKE_TOKEN not in blob2 and "***" in blob2, f"turns.error 泄了生效密钥：{errs}"
     _wipe_runtime()
-    _wipe_llm()
+    _wipe_profiles()
 
 
-def t_probe_uses_system_gateway() -> None:
-    """角色留空网关时探针测的是系统级配置：请求打到系统网关、带上系统密钥与模型。"""
-    _wipe_llm()
+def t_probe_uses_profile_gateway() -> None:
+    """角色留空网关时探针测的是所选配置：请求打到配置网关、带上配置密钥与模型。"""
+    _wipe_profiles()
     from . import probe
-    settings.save(settings.SystemLLM(model="SYS-MODEL-9", base_url="https://sysgw.test",
-                                     auth_token=FAKE_TOKEN))
+    settings.create({"name": "主力", "model": "SYS-MODEL-9", "base_url": "https://sysgw.test",
+                     "auth_token": FAKE_TOKEN})
+    second = settings.create({"name": "备用", "model": "BACKUP-9", "base_url": "https://backup.test",
+                              "api_key": FAKE_KEY})
     stub = _stub_post(status=200, text="{}")
     with _no_global_gateway(), _stub(probe, "_post", stub):
-        res = probe.probe(_role(name="dev", model="", effort=""))
+        res = probe.probe(_role(name="dev", model="", effort=""))      # 0 → 默认那条
     assert stub.calls[0]["url"] == "https://sysgw.test/v1/messages", stub.calls
     assert stub.calls[0]["body"]["model"] == "SYS-MODEL-9", stub.calls
     assert stub.calls[0]["headers"]["authorization"] == f"Bearer {FAKE_TOKEN}", stub.calls
     assert res["probed"]["base_url"] == "https://sysgw.test", res["probed"]
     assert res["probed"]["model"] == "SYS-MODEL-9", res["probed"]
-    _wipe_llm()
-    # 系统也没配 → 还是 invalid，一发请求都不许出去（不许猜地址）
+    # 显式选第二条：探针改测第二条的网关与密钥
+    stub_b = _stub_post(status=200, text="{}")
+    with _no_global_gateway(), _stub(probe, "_post", stub_b):
+        res_b = probe.probe(_role(name="dev", model="", effort="", llm_profile_id=second.id))
+    assert stub_b.calls[0]["url"] == "https://backup.test/v1/messages", stub_b.calls
+    assert stub_b.calls[0]["body"]["model"] == "BACKUP-9", stub_b.calls
+    assert stub_b.calls[0]["headers"]["x-api-key"] == FAKE_KEY, stub_b.calls
+    assert res_b["probed"]["base_url"] == "https://backup.test", res_b["probed"]
+    # 同一条解析链也喂 runtime_env：resolved_role 把配置网关填进角色副本
+    env = roles.runtime_env(settings.resolved_role(_role(name="dev", model="", effort="")),
+                            {"PATH": "/usr/bin"})
+    assert env["ANTHROPIC_BASE_URL"] == "https://sysgw.test", env
+    assert env["ANTHROPIC_AUTH_TOKEN"] == FAKE_TOKEN, env
+    _wipe_profiles()
+    # 一条配置都不剩 → 还是 invalid，一发请求都不许出去（不许猜地址）
     stub2 = _stub_post(status=200, text="{}")
     with _no_global_gateway(), _stub(probe, "_post", stub2):
         res2 = probe.probe(_role(name="plain", model="", effort=""))
-    assert stub2.calls == [], f"探针拿不到系统配置也不许猜一个地址：{stub2.calls}"
+    assert stub2.calls == [], f"探针拿不到配置也不许猜一个地址：{stub2.calls}"
     assert (res2["ok"], res2["stage"]) == (False, "invalid"), res2
 
 
@@ -1112,19 +1288,36 @@ def t_export_import_keeps_max_turns_and_secrets() -> None:
 
     导出的 yaml 按设计不含密钥，所以 --overwrite 回灌时必须沿用库里已有的那把，
     否则"做一次备份"等于"把所有角色的钥匙清空"，它们会静默回落到 CLI 的默认上游。
+    角色选的大模型配置同一条标准：yaml 按**名字**带（id 跨库不稳定），回灌按名字解析回
+    id——不带的话回灌会把所有角色静默改跟默认那条配置，上游网关换掉且无任何报错。
     """
     from . import roles as R
+    _wipe_profiles()
+    keep = settings.create({"name": "备用网关", "model": "BACKUP-9"})
     R.save(_role(name="dev", base_url="https://gw.test", auth_token=FAKE_TOKEN,
-                 api_key=FAKE_KEY, max_turns=7))
+                 api_key=FAKE_KEY, max_turns=7, llm_profile_id=keep.id))
     out = R.to_yaml(R.load("dev"))
     assert "max_turns: 7" in out, out
+    assert "llm_profile: 备用网关" in out, out
+    assert "llm_profile_id" not in out, "id 跨库不稳定，不许把 id 写进 yaml"
     assert FAKE_TOKEN not in out and FAKE_KEY not in out, out
     dst = _TMP_ROOT / "bak"
     assert R.export_yaml_dir(dst) == 1
+    # 复现旧病的前置：把手上的行打回跟随默认（= 回灌前库里没有选择），再回灌
+    R.save(_role(name="dev", base_url="https://gw.test", auth_token=FAKE_TOKEN,
+                 api_key=FAKE_KEY, max_turns=7))
+    assert R.load("dev").llm_profile_id == 0, "前置没铺好：行本该已被打回 0"
     assert R.import_yaml_dir(dst, overwrite=True) == 1
     back = R.load("dev")
     assert (back.max_turns, back.auth_token, back.api_key, back.base_url) == \
         (7, FAKE_TOKEN, FAKE_KEY, "https://gw.test"), R.public_dict(back)
+    assert back.llm_profile_id == keep.id, f"回灌把角色的配置选择清零了：{back.llm_profile_id}"
+    # 名字在库里查不到（配置在别的库被删了）→ 回落 0 跟随默认，宽容到底不炸导入
+    f = dst / "dev.yaml"
+    f.write_text(f.read_text(encoding="utf-8").replace("备用网关", "查无此配置"), encoding="utf-8")
+    assert R.import_yaml_dir(dst, overwrite=True) == 1
+    assert R.load("dev").llm_profile_id == 0, "指向不存在的配置必须回落跟随默认"
+    _wipe_profiles()
 
 
 def t_probe_rejects_bad_base_url() -> None:
@@ -1265,14 +1458,12 @@ def t_tx_rolls_back_the_whole_transaction() -> None:
 
 
 def t_version_mismatch_wipes_runtime_but_keeps_config() -> None:
-    """结构版本对不上 = 清空重做：群聊记录可以整张丢，角色与 meta 记账一个都不许动。
+    """结构版本对不上 = 清空重做：群聊记录可以整张丢，角色 / 大模型配置与 meta 记账一个都不许动。
 
     预发布阶段就这么定（见 db.REBUILD_TABLES 与 README）：不写保历史的原地迁移，
     改列就提一版 SCHEMA_VERSION。但配置不能跟着丢——那要重录网关密钥，
     而且 roles_seeded 一旦丢，被删掉的角色还会从 roles/*.yaml 里复活。
     """
-    import sqlite3
-
     weird = config.DATA_DIR / "weird.sqlite3"
     if weird.exists():
         weird.unlink()
@@ -1285,32 +1476,39 @@ def t_version_mismatch_wipes_runtime_but_keeps_config() -> None:
         "CREATE TABLE roles(name TEXT PRIMARY KEY, prompt TEXT NOT NULL DEFAULT '',"
         " auth_token TEXT NOT NULL DEFAULT '', updated TEXT NOT NULL DEFAULT '');"
         "INSERT INTO roles(name,prompt,auth_token) VALUES('dev','老角色','" + FAKE_TOKEN + "');"
-        # system_llm 预先放一行：版本对撞重建后这行必须原样还在——配置表进了 REBUILD_TABLES
-        # 这条断言就会咬（变异：把 system_llm 加进重建清单，本条 FAIL）
-        "CREATE TABLE system_llm(id INTEGER PRIMARY KEY, model TEXT NOT NULL DEFAULT '',"
+        # llm_profiles 预先放一行：版本对撞重建后这行必须原样还在——配置表进了 REBUILD_TABLES
+        # 这条断言就会咬（变异：把 llm_profiles 加进重建清单，本条 FAIL）
+        "CREATE TABLE llm_profiles(id INTEGER PRIMARY KEY, name TEXT NOT NULL DEFAULT '',"
+        " is_default INTEGER NOT NULL DEFAULT 0, model TEXT NOT NULL DEFAULT '',"
         " effort TEXT NOT NULL DEFAULT '', base_url TEXT NOT NULL DEFAULT '',"
         " auth_token TEXT NOT NULL DEFAULT '', api_key TEXT NOT NULL DEFAULT '',"
         " updated TEXT NOT NULL DEFAULT '');"
-        "INSERT INTO system_llm(id,model,effort,base_url,auth_token,api_key,updated)"
-        " VALUES(1,'SYS-KEEP-7','high','https://keep.test','" + FAKE_TOKEN + "','KEY-KEEP-9','t0');")
+        "INSERT INTO llm_profiles(id,name,is_default,model,effort,base_url,auth_token,api_key,updated)"
+        " VALUES(1,'KEEP-NAME',1,'SYS-KEEP-7','high','https://keep.test','"
+        + FAKE_TOKEN + "','KEY-KEEP-9','t0');")
     raw.commit()
     raw.close()
 
+    assert "llm_profiles" not in db.REBUILD_TABLES, "配置表进了重建清单，版本对撞会抹掉网关密钥"
     saved = config.DB_PATH
     config.DB_PATH = weird
     db.reconnect()
     roles.reset_process_state()
     try:
         assert {"messages", "cursors", "turns", "queue_state"} <= _tables(), _tables()
-        assert "system_llm" in _tables(), "系统级配置表没随迁移建出来"
+        assert "llm_profiles" in _tables(), "大模型配置表没随迁移建出来"
         assert _columns_of("messages") == {"seq", "id", "room", "sender", "kind", "body", "meta", "ts"}
         assert _row_count(models.MessageRow) == 0, "认不出来的消息结构只能重建，别硬读"
         assert bus.meta_get("roles_seeded") == "1", "meta 被重建掉了，删掉的角色会从 yaml 复活"
         assert roles.load("dev").auth_token == FAKE_TOKEN, "重建把角色密钥抹了"
-        llm = settings.get()
-        assert (llm.model, llm.effort) == ("SYS-KEEP-7", "high"), llm
-        assert (llm.base_url, llm.auth_token, llm.api_key) == \
-            ("https://keep.test", FAKE_TOKEN, "KEY-KEEP-9"), llm
+        p = settings.get(1)
+        assert p is not None, "llm_profiles 里预置的那行被重建掉了"
+        assert (p.name, p.is_default) == ("KEEP-NAME", True), p
+        assert (p.model, p.effort) == ("SYS-KEEP-7", "high"), p
+        assert (p.base_url, p.auth_token, p.api_key) == \
+            ("https://keep.test", FAKE_TOKEN, "KEY-KEEP-9"), p
+        assert p.updated == "t0", p.updated
+        assert settings.default_profile().id == 1, "预置行是唯一配置，默认就该是它"
         assert bus.meta_get("schema_version") == models.SCHEMA_VERSION
         assert bus.post("main", "dev", "重建后照样能写").seq == 1
     finally:
@@ -1452,8 +1650,9 @@ def t_api_roles_view_hides_secrets() -> None:
     r0 = body["roles"][0]
     assert sorted(r0) == ["allowed_tools", "api_key_hint", "api_key_set", "auth_token_hint",
                           "auth_token_set", "auto_start", "backstory", "base_url", "cursor_seen",
-                          "effort", "goal", "max_turns", "mcp_config", "memory", "model", "name",
-                          "permission_mode", "plugin_dirs", "prompt", "wake_on"], sorted(r0)
+                          "effort", "goal", "llm_profile_id", "max_turns", "mcp_config", "memory",
+                          "model", "name", "permission_mode", "plugin_dirs", "prompt", "wake_on"], \
+        sorted(r0)
     assert r0["auth_token_set"] is True and r0["auth_token_hint"] == FAKE_TOKEN[-4:]
     assert r0["api_key_hint"] == FAKE_KEY[-4:] and r0["cursor_seen"] is False
     blob = json.dumps(body, ensure_ascii=False)
@@ -1573,9 +1772,12 @@ def t_every_api_endpoint_declares_a_response_model() -> None:
             ("GET", "/api/status"): schemas.StatusResponse,
             ("POST", "/api/wake"): schemas.WakeResponse,
             ("GET", "/api/workdir"): schemas.WorkdirResponse,
-            ("GET", "/api/settings/llm"): schemas.SystemLLMPublic,
-            ("PUT", "/api/settings/llm"): schemas.SystemLLMPublic,
-            ("POST", "/api/settings/llm/probe"): schemas.ProbeResult}
+            ("GET", "/api/llm-profiles"): schemas.LLMProfileList,
+            ("POST", "/api/llm-profiles"): schemas.LLMProfilePublic,
+            ("PUT", "/api/llm-profiles/{pid}"): schemas.LLMProfilePublic,
+            ("DELETE", "/api/llm-profiles/{pid}"): schemas.Ok,
+            ("POST", "/api/llm-profiles/{pid}/default"): schemas.LLMProfilePublic,
+            ("POST", "/api/llm-profiles/{pid}/probe"): schemas.ProbeResult}
     app = api_mod.create_app()
     got = {}
     for r in app.routes:
@@ -2070,9 +2272,12 @@ def t_api_response_models_are_exact() -> None:
             ("GET", "/api/status"): schemas.StatusResponse,
             ("POST", "/api/wake"): schemas.WakeResponse,
             ("GET", "/api/workdir"): schemas.WorkdirResponse,
-            ("GET", "/api/settings/llm"): schemas.SystemLLMPublic,
-            ("PUT", "/api/settings/llm"): schemas.SystemLLMPublic,
-            ("POST", "/api/settings/llm/probe"): schemas.ProbeResult}
+            ("GET", "/api/llm-profiles"): schemas.LLMProfileList,
+            ("POST", "/api/llm-profiles"): schemas.LLMProfilePublic,
+            ("PUT", "/api/llm-profiles/{pid}"): schemas.LLMProfilePublic,
+            ("DELETE", "/api/llm-profiles/{pid}"): schemas.Ok,
+            ("POST", "/api/llm-profiles/{pid}/default"): schemas.LLMProfilePublic,
+            ("POST", "/api/llm-profiles/{pid}/probe"): schemas.ProbeResult}
     app = api_mod.create_app()
     got = {}
     for r in app.routes:
@@ -2124,7 +2329,8 @@ def t_frontend_typescript_types_match_the_backend_models() -> None:
     pairs = {"Message": schemas.Message, "Role": schemas.RolePublic, "RolePatch": schemas.RolePatch,
              "Turn": schemas.Turn, "Member": schemas.Member, "Status": schemas.StatusResponse,
              "ProbeResult": schemas.ProbeResult, "WorkFile": schemas.WorkFile,
-             "SystemLLM": schemas.SystemLLMPublic, "SystemLLMPatch": schemas.SystemLLMPatch}
+             "LLMProfilePublic": schemas.LLMProfilePublic, "LLMProfilePatch": schemas.LLMProfilePatch,
+             "LLMProfileList": schemas.LLMProfileList}
     for name, model in pairs.items():
         assert name in ts, f"types.ts 里没有 interface {name}"
         want = set(model.model_fields) - {"ok"}       # 信封键 ok 前端只在类型里按需交叉

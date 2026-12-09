@@ -24,9 +24,10 @@
 `RolePublic` 与 `Role` 共用 RoleBase（15 个无密钥字段只写一遍）：加一个角色字段，
 读视图自动跟着长，密钥那两列永远进不了响应——这件事由类型结构保证，不靠记得过滤。
 
-大模型配置有两级：系统级（settings.py 存 system_llm 表）与角色级。角色留空的
-model / effort / base_url / auth_token / api_key = 跟随系统级；系统也没配时
-model/effort 回落 config.DEFAULT_*，网关三件套回落「claude 自己的配置」。
+大模型配置有两级：系统级的「大模型配置」（settings.py 存 llm_profiles 表，可以有多条，
+每条有名字）与角色级。角色通过 llm_profile_id 选一条；0 = 用系统默认那条。角色自己填的
+model / effort / base_url / auth_token / api_key 覆盖所选配置；角色留空的字段逐个跟随所选配置；
+所选配置也留空时 model/effort 回落 config.DEFAULT_*，网关三件套回落「claude 自己的配置」。
 解析链只有 settings.effective_llm 一份，别在别的模块自己拼。
 """
 
@@ -106,6 +107,9 @@ class RoleBase(_Model):
     max_turns: int = 0                   # >0 传给 --max-turns，限制单轮工具调用轮数
     memory: str = ""                     # 长期记忆：字符串 "on" 才算开（别改成 bool，前端按串判）
     base_url: str = ""                   # → ANTHROPIC_BASE_URL；留空 = 不覆盖上游
+    # 选用的系统级大模型配置（llm_profiles 表的 id）。0 = 用系统默认那条；指向已不存在的
+    # id 同样回落默认（删配置时会把指向它的角色先挪回 0，所以正常情况下碰不到这条兜底）。
+    llm_profile_id: int = 0
 
     @field_validator("allowed_tools", "plugin_dirs", mode="before")
     @classmethod
@@ -135,49 +139,59 @@ class Role(RoleBase):
 SECRET_FIELDS = ("auth_token", "api_key")
 
 
-class SystemLLM(_Model):
-    """系统级大模型配置：所有角色的默认值（system_llm 表的单行记录）。
+class LLMProfile(_Model):
+    """一条系统级大模型配置（llm_profiles 表的一行）：含密钥原文，只在服务端内部流转。
 
-    这是领域记录，表在 models.SystemLLMRow。字段与 RoleBase 的同名子集同义——
-    角色留空时逐字段继承这里；这里的字段再留空才是最终兜底（config.DEFAULT_* / claude 自己的配置）。
+    系统里可以有多条，角色通过 RoleBase.llm_profile_id 选其中一条。is_default 的那条是
+    「角色没选 / 选的已不存在」时用的兜底；有配置时全库恰好一条为真（settings 的写入口维护）。
+    字段与 RoleBase 的同名子集同义——角色留空时逐字段继承这里。
     """
 
+    id: int = 0
+    name: str = ""
+    is_default: bool = False
     model: str = ""
     effort: str = ""
     base_url: str = ""
     auth_token: str = ""
     api_key: str = ""
-
-
-class SystemLLMPublic(_Model):
-    """系统级配置的对外视图：密钥同样只给「配没配 + 尾 4 位」，原文永不出现。"""
-
-    model: str = ""
-    effort: str = ""
-    base_url: str = ""
-    auth_token_set: bool = False
-    auth_token_hint: str = ""
-    api_key_set: bool = False
-    api_key_hint: str = ""
     updated: str = ""
 
+
+class LLMProfilePublic(_Model):
+    """配置的对外视图：密钥只给「配没配 + 尾 4 位」，原文永不出现（结构保证）。"""
+
+    id: int
+    name: str
+    is_default: bool
+    model: str
+    effort: str
+    base_url: str
+    auth_token_set: bool
+    auth_token_hint: str
+    api_key_set: bool
+    api_key_hint: str
+    updated: str
+
     @classmethod
-    def from_llm(cls, llm: SystemLLM, *, updated: str = "") -> SystemLLMPublic:
-        d = {f: getattr(llm, f) for f in SystemLLM.model_fields}
+    def from_profile(cls, p: LLMProfile) -> LLMProfilePublic:
+        d: dict[str, Any] = {f: getattr(p, f) for f in
+                             ("id", "name", "is_default", "model", "effort", "base_url", "updated")}
         for k in SECRET_FIELDS:
-            raw = str(getattr(llm, k, "") or "")
+            raw = str(getattr(p, k, "") or "")
             d[f"{k}_set"] = bool(raw)
             d[f"{k}_hint"] = raw[-4:]
-        return cls(**d, updated=updated)
+        return cls(**d)
 
 
-class SystemLLMPatch(BaseModel):
-    """PUT /api/settings/llm 与 POST /api/settings/llm/probe 的请求体。
+class LLMProfilePatch(BaseModel):
+    """POST/PUT /api/llm-profiles 与 POST /api/llm-profiles/{id}/probe 的请求体。
 
-    三态与 RolePatch 一致：不传 = 保持原值，传 "" = 清空（= 角色跟随此字段时改用兜底），
-    传非空 = 覆盖。密钥只存在于写方向。
+    三态与 RolePatch 一致：不传 = 保持原值，传 "" = 清空，传非空 = 覆盖。
+    name 新建时必填（settings.create 校验），更新时传空串会被拒。
     """
 
+    name: str | None = Field(default=None, max_length=60)
     model: str | None = Field(default=None, max_length=120)
     effort: str | None = Field(default=None, max_length=40)
     base_url: str | None = Field(default=None, max_length=500)
@@ -185,13 +199,20 @@ class SystemLLMPatch(BaseModel):
     api_key: str | None = Field(default=None, max_length=400)
 
 
+class LLMProfileList(_Model):
+    profiles: list[LLMProfilePublic]
+
+
 class EffectiveLLM(_Model):
-    """一个角色实际生效的大模型配置（解析链的唯一出口，worker/probe/api 都吃这个）。
+    """一个角色实际生效的大模型配置（解析链的唯一出口，worker/probe/api/cli 都吃这个）。
 
     五个字段保证非空可用：model/effort 空到最后会回落 config.DEFAULT_*；
     网关三件套空到最后 = 不注入环境、由 claude 自己决定上游。
+    profile_id / profile_name 标明这份值来自哪条配置（没有任何配置时为 0 / ""）。
     """
 
+    profile_id: int = 0
+    profile_name: str = ""
     model: str = ""
     effort: str = ""
     base_url: str = ""
@@ -314,6 +335,7 @@ class RolePatch(BaseModel):
     base_url: str | None = Field(default=None, max_length=500)
     auth_token: str | None = Field(default=None, max_length=400)
     api_key: str | None = Field(default=None, max_length=400)
+    llm_profile_id: int | None = Field(default=None, ge=0, le=2**31 - 1)
 
     @field_validator("permission_mode")
     @classmethod

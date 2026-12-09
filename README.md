@@ -17,10 +17,10 @@ src/
     db.py         连接层：一条共享连接 + 一把可重入锁、会话、建表与轻量迁移
     bus.py        消息总线仓储：群聊记录 + 每个员工的已读水位（只有 ORM 查询，没有裸 SQL）
     roles.py      角色包仓储与规则（提示词 + 模型/权限/工具/MCP/插件 + 自己的网关与密钥）
-    settings.py   系统级大模型配置（system_llm 表）与「角色留空字段跟随谁」的解析链
+    settings.py   大模型配置（llm_profiles 表，多条具名、恰一条默认）与「角色留空字段跟随谁」的解析链
     worker.py     一轮 = 一次 `claude -p --resume <session>` 调用
     supervisor.py 调度器：谁该醒、接力几层、失败了怎么退避
-    api.py        FastAPI（/api/messages /api/say /api/roles /api/settings/llm /api/status /api/stream ...）
+    api.py        FastAPI（/api/messages /api/say /api/roles /api/llm-profiles /api/status /api/stream ...）
     cli.py        命令入口（Click，命令名 `loveless`）
   oldmony/      前端 Vue 3 + TS + Vite（独立工程，dev 时代理 /api → :8765）
 roles/          角色种子 yaml（leader / dev / tester / writer）：仅首次建库时导入 + export 落点
@@ -86,9 +86,15 @@ cd src/oldmony && npm run dev    # 前端：http://localhost:5173
   由 `claude` 按它自己的配置（环境里已有的 `ANTHROPIC_*` 或本机登录态）走。
   所以「组长走便宜网关、开发走配额宽的网关」是配置问题，不用改代码。
   密钥只进库、不进导出文件、不进接口响应（读接口只回 `*_set` 与尾 4 位）；`.loveless/` 已在 `.gitignore` 里。
-- **大模型配置有两级**：系统级（`system_llm` 表，前端「角色包」页顶上的「系统级模型配置」卡片，
-  或 `PUT /api/settings/llm`）与角色级（`roles` 表的字段）。角色的 `model` / `effort` /
-  网关三件套**留空 = 跟随系统级**，自己填了就覆盖；两级都空时 `model`/`effort` 回落
+- **大模型配置有两级**：系统级是 `llm_profiles` 表里的多条具名配置（前端「角色包」页顶上的
+  「大模型配置」卡片，或 `/api/llm-profiles` 一组接口维护），恰有一条 `is_default`——库里
+  首条自动成为默认，删除默认时顺延给剩下第一条，删某条配置时引用它的角色挪回跟随默认。
+  `roles-export`/`roles-import` 往返同样带上角色的选择：yaml 里按**名字**写
+  `llm_profile: 配置名`（id 跨库不稳定），回灌按名字解析回 id，查不到回落跟随默认——
+  备份恢复不丢选择。
+  角色级是 `roles` 表的字段，角色用 `llm_profile_id` 选一条跟随（0、或指向的配置已不存在
+  = 跟默认那条）；角色自己填了的 `model` / `effort` / 网关三件套**逐字段覆盖**所选配置
+  ——可以只填 model、网关继续跟配置走。角色和所选配置都没填的 `model`/`effort` 回落
   `LOVELESS_DEFAULT_MODEL` / `LOVELESS_DEFAULT_EFFORT`，网关回落「不覆盖，由 claude 自己决定」。
   解析链只有 `settings.effective_llm` 一份（worker 拼参数、探针测配置都吃它）；
   「角色页」的连通性测试测的也是解析后的生效配置。
@@ -156,11 +162,13 @@ queue_state）再按当前模型重建，并把新版本号记进 `meta`。
 | `LOVELESS_HEARTBEAT_MIN` | 0 | >0 时组长每隔 N 分钟被唤醒自查（心跳） |
 | `LOVELESS_RETRY_COOLDOWN` | 120 | 彻底失败后的补跑间隔（有 429 提示时以提示为准） |
 | `LOVELESS_DATA_DIR` | .loveless | SQLite（含角色表与密钥）与会话水位 |
-| `LOVELESS_DEFAULT_MODEL` / `LOVELESS_DEFAULT_EFFORT` | Fast / medium | 最终兜底：角色和系统级配置（`system_llm` 表）都没填 `model` / `effort` 时才用 |
+| `LOVELESS_DEFAULT_MODEL` / `LOVELESS_DEFAULT_EFFORT` | Fast / medium | 最终兜底：角色和所选大模型配置都没填 `model` / `effort` 时才用 |
 | `LOVELESS_PROBE_TIMEOUT` | 20 | 连通性测试打上游 `/v1/messages` 的超时（秒） |
 | `LOVELESS_PROBE_INSECURE` | 空 | 设 1 跳过 TLS 校验，自建网关用自签证书时才需要 |
 
 角色的 `base_url` / `auth_token` / `api_key` 不在 `.env` 里配——每角色的在前端角色页或
-`loveless add --base-url/--token/--api-key` 里，系统级的在「角色包」页顶上的
-「系统级模型配置」卡片（或 `PUT /api/settings/llm`），都落 SQLite。
-角色没配的网关字段先跟随系统级，系统级也没配才由 `claude` 自己决定上游。
+`loveless add --base-url/--token/--api-key` 里（`--llm <配置名>` 顺带选跟随哪条大模型配置，
+留空 = 系统默认那条），多条具名配置本身在前端「角色包」页顶上的「大模型配置」卡片
+（或 `/api/llm-profiles`：GET/POST 列表与新建、PUT/DELETE `/{id}`、POST `/{id}/default`、
+POST `/{id}/probe`），都落 SQLite。
+角色没配的网关字段先跟随所选配置，所选配置也没配才由 `claude` 自己决定上游。

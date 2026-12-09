@@ -256,22 +256,30 @@ def tail(lines: int) -> None:
 def _cred_hint(r: roles.Role) -> str:
     """密钥只报「配没配 + 尾 4 位」：终端会滚进日志和截图，原文不能出来。
 
-    角色没自带就报系统级那两把——口径必须与网关列的「跟随系统网关」一致，
-    否则同一行会出现「网关=跟随系统网关 密钥=未配」而实际注入了系统密钥的自相矛盾。
+    角色没自带就报它所选配置的那两把——口径必须与网关列的「跟随配置网关」一致，
+    否则同一行会出现「网关=跟随配置网关 密钥=未配」而实际注入了配置里的密钥的自相矛盾。
     """
     bits = [f"{k} …{v[-4:]}" for k, v in (("token", r.auth_token), ("key", r.api_key)) if v]
     if bits:
         return "已配(" + ", ".join(bits) + ")"
-    g = settings.get()
-    sys_bits = [f"{k}(系统) …{v[-4:]}" for k, v in (("token", g.auth_token), ("key", g.api_key)) if v]
-    return "已配(系统: " + ", ".join(sys_bits) + ")" if sys_bits else "未配"
+    e = settings.effective_llm(r)
+    inh = [f"{k}(配置) …{v[-4:]}" for k, v in (("token", e.auth_token), ("key", e.api_key)) if v]
+    return "已配(" + ", ".join(inh) + ")" if inh else "未配"
 
 
 def _gw_label(role: roles.Role) -> str:
-    """网关一栏的统一说法：角色没配就标「跟随系统」（系统也没配才是交给 claude 自己）。"""
+    """网关一栏的统一说法：角色没配就标「跟随配置」（配置里也没有才是交给 claude 自己）。"""
     if role.base_url:
         return role.base_url
-    return "跟随系统网关" if settings.has_gateway() else "未配"
+    return "跟随配置网关" if settings.has_gateway(role) else "未配"
+
+
+def _llm_label(role: roles.Role) -> str:
+    """角色用的是哪条大模型配置：显式选了就写名字，没选就标「默认」。"""
+    eff = settings.effective_llm(role)
+    if not eff.profile_name:
+        return "无（系统还没建大模型配置）"
+    return eff.profile_name if role.llm_profile_id else f"{eff.profile_name}(默认)"
 
 
 @cli.command(context_settings=HELP_OPTION_NAMES)
@@ -284,8 +292,8 @@ def roles_cmd() -> None:
         return
     for n, r in rs.items():
         eff = settings.effective_llm(r)
-        click.echo(f"- {n}: model={r.model or f'{eff.model}(系统)'} "
-                   f"effort={r.effort or f'{eff.effort}(系统)'} wake_on={r.wake_on} "
+        click.echo(f"- {n}: 配置={_llm_label(r)} model={r.model or f'{eff.model}(配置)'} "
+                   f"effort={r.effort or f'{eff.effort}(配置)'} wake_on={r.wake_on} "
                    f"perm={r.permission_mode} auto={r.auto_start} prompt={len(r.prompt)}字")
         click.echo(f"    网关={_gw_label(r)} 密钥={_cred_hint(r)} memory={r.memory or 'off'}")
 
@@ -323,20 +331,30 @@ cli.add_command(roles_cmd, "roles")
                    "gitignore，别提交库文件）；注意命令行里的它会进 shell 历史，敏感场景改用前端填")
 @click.option("--api-key", "api_key", default=None,
               help="x-api-key 密钥（注入 ANTHROPIC_API_KEY）。同样存进本地 SQLite")
+@click.option("--llm", "llm", default=None,
+              help="选用的大模型配置名（在前端「大模型配置」里建好的那条）；留空=系统默认那条")
 def add(name: str, prompt: str | None, prompt_file: str | None, goal: str | None,
         backstory: str | None, model: str | None, wake: str | None, perm: str | None,
         effort: str | None, tools: str | None, memory: str | None,
         max_turns: int | None, base_url: str | None, token: str | None,
-        api_key: str | None) -> None:
+        api_key: str | None, llm: str | None) -> None:
     """新增/修改角色包（已存在则按给的选项覆盖，没给的选项保持原值）。"""
     body = ""
     if prompt_file:
         body = Path(prompt_file).read_text(encoding="utf-8")
     elif prompt:
         body = prompt
+    llm_id: int | None = None
+    if llm is not None:
+        llm_id = settings.id_by_name(llm) if llm.strip() else 0
+        if llm.strip() and llm_id is None:
+            names = [p.name for p in settings.list_profiles()]
+            click.echo(f"没有名为 {llm!r} 的大模型配置；现有：{' / '.join(names) or '（无）'}", err=True)
+            raise SystemExit(2)
     r = roles.load(name) or roles.Role(name=name)
     try:
         roles.merge_update(r, {
+            "llm_profile_id": llm_id,
             "prompt": body.strip() if body else None,
             "goal": goal,
             "backstory": backstory,
@@ -363,7 +381,7 @@ def add(name: str, prompt: str | None, prompt_file: str | None, goal: str | None
         click.echo(str(e), err=True)
         raise SystemExit(2)
     click.echo(f"已保存角色 {saved}（roles 表）")
-    if roles.has_credentials(r) or settings.has_gateway():
+    if roles.has_credentials(r) or settings.has_gateway(r):
         click.echo(f"  网关={_gw_label(r)}，验证一下：uv run loveless probe {saved}")
 
 

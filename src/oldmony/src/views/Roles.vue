@@ -1,7 +1,7 @@
 <script setup lang="ts">
 import { computed, onMounted, ref } from 'vue'
 import { api } from '../api/client'
-import type { ProbeResult, Role, RolePatch, SystemLLM, SystemLLMPatch } from '../types'
+import type { LLMProfilePatch, LLMProfilePublic, ProbeResult, Role, RolePatch } from '../types'
 
 // 模型/思考强度只是「常用提示」，不是枚举：角色现在可以对接自己的网关，
 // 模型名由网关侧定义，所以用 input + datalist，别把可选项写死成唯一答案。
@@ -50,8 +50,8 @@ const blank = (): Form => ({
   prompt: '',
   goal: '',
   backstory: '',
-  // model / effort 留空 = 跟随系统级配置（系统默认卡片里配），别在前端写死 'Fast'：
-  // 那会把「跟随系统」顶成一份写死的旧值，系统默认就再也管不到这个角色。
+  // model / effort 留空 = 跟随所选的大模型配置（下面的下拉再选哪条；默认跟随系统默认那条），
+  // 别在前端写死 'Fast'：那会把「跟随配置」顶成一份写死的旧值，配置就再也管不到这个角色。
   model: '',
   effort: '',
   permission_mode: 'acceptEdits',
@@ -63,6 +63,8 @@ const blank = (): Form => ({
   max_turns: 0,
   memory: '',
   base_url: '',
+  // 新建默认跟随系统默认那条配置；编辑时从角色读视图原样带过来。
+  llm_profile_id: 0,
   auth_token_set: false,
   auth_token_hint: '',
   api_key_set: false,
@@ -103,148 +105,267 @@ async function load() {
   }
 }
 
-// ---------------------------------------------------------------- 系统级模型配置
-// 角色的 model / effort / base_url / 密钥留空 = 跟随这里的值；角色自己填了就用角色自己的。
+// ---------------------------------------------------------------- 大模型配置（可多条）
+// 系统里可以有多条命名配置（llm_profiles 表），角色通过 llm_profile_id 选一条，0 = 默认那条。
+// 角色自己填的字段仍逐字段覆盖所选配置——选择与直配并存，解析链只有后端 effective_llm 一份。
 
-const sys = ref<SystemLLM | null>(null)
-const sysOpen = ref(false)
-const sysSaving = ref(false)
-const sysProbing = ref(false)
-const sysProbe = ref<ProbeResult | null>(null)
+const profiles = ref<LLMProfilePublic[]>([])
+const pfOpen = ref(false)
+const pfEditId = ref(0)      // 0 = 新建；>0 = 正在编辑这条配置
+const pfSaving = ref(false)
+const pfProbing = ref(false)
+const pfProbe = ref<ProbeResult | null>(null)
 // 编辑态只带可写字段；密钥是只写不读的草稿，初值只能是空。
-const sysForm = ref({ model: '', effort: '', base_url: '', auth_token: '', api_key: '' })
+const pfForm = ref({ name: '', model: '', effort: '', base_url: '', auth_token: '', api_key: '' })
+// 正在编辑的那条的库值：密钥占位与「清除」按钮的显隐要它（新建时为 null）。
+const pfStored = ref<LLMProfilePublic | null>(null)
 // 密钥三态：草稿空 + 没点清除 => body 里不带这个键（保持原值）；点了清除 => 传 ""；敲了字 => 传新值。
-const sysCleared = ref({ token: false, key: false })
+const pfCleared = ref({ token: false, key: false })
+// 探针的三态纪律：用户没动过的字段干脆不传（保持库值），探的才是「保存后会是什么」。
+const pfDirty = ref({ name: false, model: false, effort: false, base_url: false })
 
-const sysHasGateway = computed(() =>
-  !!(sys.value && (sys.value.base_url || sys.value.auth_token_set || sys.value.api_key_set)))
+// 系统默认那条：角色下拉的「跟随系统默认」要带上它的名字，兜底提示也要指名道姓。
+const defaultProfile = computed(() => profiles.value.find((p) => p.is_default) || null)
 
-// 密钥口径与后端 probe.summary 一致（auth_token 或 api_key 配了才算），系统只配 base_url
-// 不代表探针带了密钥——用 sysHasGateway 兜底会把「只配了地址」报成「已带上」。
-const sysHasKey = computed(() =>
-  !!(sys.value && (sys.value.auth_token_set || sys.value.api_key_set)))
+// 角色编辑器当前生效的配置：llm_profile_id=0 或指向已删的 id 都回落默认那条
+// （与后端 effective_llm 的回落顺序一致），占位文案照它说才不骗人。
+const editingProfile = computed<LLMProfilePublic | null>(() => {
+  const r = editing.value
+  if (!r) return null
+  if (!r.llm_profile_id) return defaultProfile.value
+  return profiles.value.find((p) => p.id === r.llm_profile_id) || defaultProfile.value
+})
 
-const sysBaseUrlBad = computed(() => {
-  const u = sysForm.value.base_url.trim()
+// 所选配置带没带密钥 / 网关（角色自己没填密钥时的兜底口径）。
+const editingHasAuth = computed(() =>
+  !!(editingProfile.value && (editingProfile.value.auth_token_set || editingProfile.value.api_key_set)))
+const editingHasGateway = computed(() => {
+  const p = editingProfile.value
+  return !!(p && (p.base_url || p.auth_token_set || p.api_key_set))
+})
+
+const pfBaseUrlBad = computed(() => {
+  const u = pfForm.value.base_url.trim()
   return !!u && !/^https?:\/\/\S{2,}$/i.test(u)
 })
 
-async function loadSys() {
+async function loadProfiles() {
   try {
-    sys.value = await api.llmSettings()
+    profiles.value = (await api.llmProfiles()).profiles
+    // 打开中的角色编辑器若正指着刚被删掉的那条：后端已把角色挪回 0、列表也重载了，
+    // 表单快照必须跟着回落——否则下拉没有任何 option 匹配渲染成空白，不改任何东西
+    // 点保存会原样带上旧 id，被后端的存在性校验 400 挡下。
+    const r = editing.value
+    if (r && r.llm_profile_id && !profiles.value.some((p) => p.id === r.llm_profile_id)) {
+      r.llm_profile_id = 0
+    }
   } catch (e) {
-    toast.value = `系统默认读取失败：${(e as Error).message}`
+    toast.value = `大模型配置读取失败：${(e as Error).message}`
   }
 }
 
-async function openSys() {
-  // 没成功读到系统配置就别开编辑：全空表单一保存会把库里已存的 model/base_url 清掉
-  if (!sys.value) await loadSys()
-  if (!sys.value) {
-    toast.value = '系统默认没读到，不能盲编辑：先等页面重新加载成功'
-    return
-  }
-  sysOpen.value = true
-  sysProbe.value = null
-  sysCleared.value = { token: false, key: false }
-  const s = sys.value
-  sysForm.value = {
-    model: s.model,
-    effort: s.effort,
-    base_url: s.base_url,
-    auth_token: '',
-    api_key: '',
-  }
+function openPfNew() {
+  pfEditId.value = 0
+  pfStored.value = null
+  pfOpen.value = true
+  pfProbe.value = null
+  pfCleared.value = { token: false, key: false }
+  pfDirty.value = { name: false, model: false, effort: false, base_url: false }
+  pfForm.value = { name: '', model: '', effort: '', base_url: '', auth_token: '', api_key: '' }
 }
 
-// PUT 和探针共用这一份 body：探针测的就是「这么保存下去会是什么结果」。
-function sysBody(): SystemLLMPatch {
-  const f = sysForm.value
-  const body: SystemLLMPatch = {
+function editProfile(p: LLMProfilePublic) {
+  pfEditId.value = p.id
+  pfStored.value = p
+  pfOpen.value = true
+  pfProbe.value = null
+  pfCleared.value = { token: false, key: false }
+  pfDirty.value = { name: false, model: false, effort: false, base_url: false }
+  pfForm.value = { name: p.name, model: p.model, effort: p.effort, base_url: p.base_url, auth_token: '', api_key: '' }
+}
+
+function closePf() {
+  pfOpen.value = false
+  pfProbe.value = null
+}
+
+// 新建没有「保持原值」可言：表单里有什么就存什么。名字必填由保存按钮禁用兜一道，
+// 后端对缺名字还会再拦一次 400。
+function pfCreateBody(): LLMProfilePatch {
+  const f = pfForm.value
+  const body: LLMProfilePatch = {
+    name: f.name.trim(),
     model: f.model.trim(),
     effort: f.effort.trim(),
     base_url: f.base_url.trim(),
   }
   const token = f.auth_token.trim()
   if (token) body.auth_token = token
-  else if (sysCleared.value.token) body.auth_token = ''
   const key = f.api_key.trim()
   if (key) body.api_key = key
-  else if (sysCleared.value.key) body.api_key = ''
   return body
 }
 
-async function saveSys() {
-  if (!sys.value) {         // 没成功读过就存 = 用全空表单盲存，会清掉已存配置
-    toast.value = '系统默认没读到，不能盲存：先刷新页面再试'
-    bad.value = true
-    return
-  }
-  if (sysBaseUrlBad.value) return
-  sysSaving.value = true
+// PUT 和探针共用这一份 body：探针测的就是「这么保存下去会是什么结果」。
+// 没动过的字段不传（保持库值）；密钥仍按三态：敲了字 = 覆盖，点了清除 = 清空，否则不带键。
+function pfBody(): LLMProfilePatch {
+  const f = pfForm.value
+  const body: LLMProfilePatch = {}
+  if (pfDirty.value.name) body.name = f.name.trim()
+  if (pfDirty.value.model) body.model = f.model.trim()
+  if (pfDirty.value.effort) body.effort = f.effort.trim()
+  if (pfDirty.value.base_url) body.base_url = f.base_url.trim()
+  const token = f.auth_token.trim()
+  if (token) body.auth_token = token
+  else if (pfCleared.value.token) body.auth_token = ''
+  const key = f.api_key.trim()
+  if (key) body.api_key = key
+  else if (pfCleared.value.key) body.api_key = ''
+  return body
+}
+
+async function saveProfile() {
+  if (pfBaseUrlBad.value || !pfForm.value.name.trim()) return
+  pfSaving.value = true
+  bad.value = false
   try {
-    sys.value = await api.saveLLMSettings(sysBody())
-    toast.value = '系统默认已保存：留空模型字段的角色立刻跟随新值'
-    // 保存已生效，「撤销清除」许诺的撤销在服务端已无从谈起，必须把清除旗标归零
-    sysCleared.value = { token: false, key: false }
-    sysProbe.value = null
+    if (pfEditId.value) {
+      const p = await api.updateLLMProfile(pfEditId.value, pfBody())
+      toast.value = `配置已保存：${p.name}`
+      await loadProfiles()
+      closePf()
+    } else {
+      const p = await api.createLLMProfile(pfCreateBody())
+      await loadProfiles()
+      closePf()
+      toast.value = `配置已新建：${p.name}，正在测试连通性…`
+      await probeRow(p)       // 新建态没有 pid 可探：先落库拿到 id，再按库值探
+    }
   } catch (e) {
-    toast.value = `保存失败：${(e as Error).message}`
     bad.value = true
+    toast.value = `保存失败：${(e as Error).message}`    // 重名 / 缺名等 400 文案在这里透出
   } finally {
-    sysSaving.value = false
+    pfSaving.value = false
   }
 }
 
-async function probeSys() {
-  if (sysProbing.value || sysBaseUrlBad.value) return
-  sysProbing.value = true
-  sysProbe.value = null
+// 编辑态探针：探「这份表单保存后会是什么」，body 按 pfBody 的三态只带动过的字段。
+async function probeEditing() {
+  if (!pfEditId.value || pfProbing.value || pfBaseUrlBad.value) return
+  pfProbing.value = true
+  pfProbe.value = null
   try {
-    sysProbe.value = await api.probeLLMSettings(sysBody())
+    pfProbe.value = await api.probeLLMProfile(pfEditId.value, pfBody())
   } catch (e) {
-    sysProbe.value = failSysProbe((e as Error).message)
+    pfProbe.value = failPfProbe((e as Error).message)
   } finally {
-    sysProbing.value = false
+    pfProbing.value = false
   }
 }
 
-// 系统卡片自己的失败摘要：从 sysForm 取值。别复用 failProbe——它读角色编辑器，
-// 而系统卡片与角色编辑器互不互斥，会把另一个角色的配置当成系统探测摘要展示。
-function failSysProbe(msg: string): ProbeResult {
-  const f = sysForm.value
-  const hasKey = !!(f.auth_token.trim() || f.api_key.trim() ||
-    (sys.value?.auth_token_set && !sysCleared.value.token) ||
-    (sys.value?.api_key_set && !sysCleared.value.key))
+// 行内探针 / 新建后的「保存并测试」：探的是库里已存的值（body 全不传 = 全保持）。
+// 后端同一条配置同时只让测一个，撞上了会直接回失败文案，这里只管把它显示出来。
+async function probeRow(p: LLMProfilePublic) {
+  if (pfProbing.value) return
+  pfProbing.value = true
+  pfProbe.value = null
+  try {
+    pfProbe.value = await api.probeLLMProfile(p.id, {})
+  } catch (e) {
+    pfProbe.value = failPfProbe((e as Error).message, p)
+  } finally {
+    pfProbing.value = false
+  }
+}
+
+// 配置卡片自己的失败摘要。别复用 failProbe——它读角色编辑器，而配置卡片与角色编辑器
+// 互不互斥，会把角色表单里的值当成配置探测的摘要。行内测试按库值取（表单可能没开），
+// 编辑态按表单取（表单才是「保存后会是什么」的那份值）。
+function failPfProbe(msg: string, row?: LLMProfilePublic): ProbeResult {
+  const f = pfForm.value
+  const hasKey = row
+    ? (row.auth_token_set || row.api_key_set)
+    : !!(f.auth_token.trim() || f.api_key.trim() ||
+      (pfStored.value?.auth_token_set && !pfCleared.value.token) ||
+      (pfStored.value?.api_key_set && !pfCleared.value.key))
   return {
     ok: false, stage: 'invalid', status: null, latency_ms: 0,
     detail: `测试请求没发出去：${msg}`,
     checked_at: new Date().toISOString(),
-    probed: { name: '(系统)', model: f.model.trim(), base_url: f.base_url.trim(), has_auth: hasKey },
+    probed: {
+      name: row?.name || f.name.trim() || '(新配置)',
+      model: row ? row.model : f.model.trim(),
+      base_url: row ? row.base_url : f.base_url.trim(),
+      has_auth: hasKey,
+    },
   }
 }
 
-const sysProbeCls = computed(() => {
-  const p = sysProbe.value
+const pfProbeCls = computed(() => {
+  const p = pfProbe.value
   if (!p) return ''
   if (p.stage === 'limited') return 'warn'
   return p.ok ? 'good' : 'bad'
 })
 
-const sysProbeLabel = computed(() => {
-  const p = sysProbe.value
+const pfProbeLabel = computed(() => {
+  const p = pfProbe.value
   if (!p) return ''
   return STAGE_TEXT[p.stage] || (p.ok ? `通（${p.stage}）` : `不通（${p.stage}）`)
 })
 
-function clearSys(which: 'token' | 'key') {
+// 配置自己的密钥字段就是这条配置的最终值（继承只有 配置→角色 一层），不能再说「跟随系统」
+// ——那是自指：留空的最终语义是交给 claude 自己已有的配置（与「清除」后的警告同一口径）。
+function pfSecretHint(set: boolean, hint: string) {
+  return set ? `已配置 ····${hint}（留空保持不变）` : '留空 = 用 claude 已有的配置'
+}
+
+function clearPf(which: 'token' | 'key') {
   if (which === 'token') {
-    sysCleared.value.token = !sysCleared.value.token
-    if (sysCleared.value.token) sysForm.value.auth_token = ''
+    pfCleared.value.token = !pfCleared.value.token
+    if (pfCleared.value.token) pfForm.value.auth_token = ''
   } else {
-    sysCleared.value.key = !sysCleared.value.key
-    if (sysCleared.value.key) sysForm.value.api_key = ''
+    pfCleared.value.key = !pfCleared.value.key
+    if (pfCleared.value.key) pfForm.value.api_key = ''
   }
+}
+
+async function setDefaultPf(p: LLMProfilePublic) {
+  try {
+    await api.setDefaultLLMProfile(p.id)
+    toast.value = `系统默认已切换为：${p.name}`
+    await loadProfiles()
+  } catch (e) {
+    bad.value = true
+    toast.value = `切换默认失败：${(e as Error).message}`
+  }
+}
+
+async function delProfile(p: LLMProfilePublic) {
+  if (!confirm(`删除大模型配置 ${p.name}？（引用它的角色会自动改回跟随默认）`)) return
+  try {
+    await api.deleteLLMProfile(p.id)
+    if (pfEditId.value === p.id) closePf()      // 正在编辑的那条被删了，表单别再留着
+    else pfProbe.value = null                   // 卡片下面挂着的测试结果也别再替它说话
+    // 后端把引用它的角色挪回了 0，角色列表不重读的话「配置=」列还会挂着旧名字
+    await Promise.all([loadProfiles(), load()])
+  } catch (e) {
+    bad.value = true
+    toast.value = `删除失败：${(e as Error).message}`
+  }
+}
+
+// 配置行的网关徽标口径：三件套配了任意一件就算「已配」。
+function pfHasGateway(p: LLMProfilePublic): boolean {
+  return !!(p.base_url || p.auth_token_set || p.api_key_set)
+}
+
+// 角色列表行的「配置=」：0 = 默认；指向的 id 查不到显示「已删（跟随默认）」——后端解析链
+// 会兜底默认那条，这里只是把「名字已经查不到」如实说出来。
+function profileName(r: Role): string {
+  if (!r.llm_profile_id) return '默认'
+  const p = profiles.value.find((x) => x.id === r.llm_profile_id)
+  return p ? p.name : '已删（跟随默认）'
 }
 
 function startEdit(form: Form) {
@@ -272,15 +393,9 @@ function create() {
 }
 
 function secretHint(set: boolean, hint: string) {
-  // 留空的语义只讲用户关心的结果：这一项不单独设，跟随系统级配置（系统也没配才轮到
-  // claude 自己已有的配置）。别在界面上讲环境变量命名空间之类的实现细节。
-  return set ? `已配置 ····${hint}（留空保持不变）` : '留空 = 跟随系统默认'
-}
-
-function sysSecretHint(set: boolean, hint: string) {
-  // 系统级字段自己就是默认值，不能再说「跟随系统」——那是自指：留空的最终语义
-  // 是交给 claude 自己已有的配置（与「清除」后的警告文案同一口径）。
-  return set ? `已配置 ····${hint}（留空保持不变）` : '留空 = 用 claude 已有的配置'
+  // 留空的语义只讲用户关心的结果：这一项不单独设，跟随所选的大模型配置（选择与直配并存，
+  // 逐字段覆盖；所选配置也没配才轮到 claude 自己已有的配置）。别在界面上讲实现细节。
+  return set ? `已配置 ····${hint}（留空保持不变）` : '留空 = 跟随所选大模型配置'
 }
 
 function clearSecret(which: 'token' | 'key') {
@@ -303,7 +418,7 @@ function formBody(): RolePatch {
     prompt: r.prompt,
     goal: r.goal.trim(),
     backstory: r.backstory,
-    // model / effort 传 "" = 清空，角色改为跟随系统级配置（后端不再兜底成默认值）。
+    // model / effort 传 "" = 清空，角色改为跟随所选的大模型配置（后端解析链再兜 config 默认值）。
     model: r.model.trim(),
     effort: r.effort.trim(),
     permission_mode: r.permission_mode,
@@ -315,6 +430,8 @@ function formBody(): RolePatch {
     max_turns: Number.isFinite(r.max_turns) ? Math.max(0, Math.trunc(r.max_turns)) : 0,
     memory: r.memory,
     base_url: r.base_url.trim(),
+    // 数字直接传：等值 = 无操作，「不传 = 保持」的三态只为密钥/字符串字段保留。
+    llm_profile_id: r.llm_profile_id,
   }
   const token = r.auth_token.trim()
   if (token) body.auth_token = token
@@ -351,8 +468,11 @@ function failProbe(msg: string): ProbeResult {
     detail: `测试请求没发出去：${msg}`,
     checked_at: new Date().toISOString(),
     probed: {
-      name: r?.name.trim() || '', model: r?.model.trim() || sys.value?.model || '',
-      base_url: (r?.base_url || '').trim(), has_auth: hasOwnKey.value || sysHasKey.value,
+      name: r?.name.trim() || '',
+      // 角色没自己填模型时，摘要照所选配置说（0/失效 id 已在 editingProfile 里回落默认）。
+      model: r?.model.trim() || editingProfile.value?.model || '',
+      base_url: (r?.base_url || '').trim(),
+      has_auth: hasOwnKey.value || editingHasAuth.value,
     },
   }
 }
@@ -422,7 +542,7 @@ function gwChip(r: Role) {
 
 onMounted(() => {
   load()
-  loadSys()
+  loadProfiles()
   setTimeout(() => (toast.value = ''), 4000)
 })
 </script>
@@ -436,79 +556,110 @@ onMounted(() => {
         保存后调度器下一次扫描即生效，不用重启。<code>wake_on=*</code> 的角色是组长，任何发言都会叫他。
       </p>
       <div class="card syscard">
-        <h4>系统级模型配置
+        <h4>大模型配置
           <span class="spacer" />
-          <button class="btn sec" @click="sysOpen ? (sysOpen = false) : openSys()">
-            {{ sysOpen ? '收起' : '编辑' }}</button>
+          <button class="btn sec" @click="pfOpen ? closePf() : openPfNew()">
+            {{ pfOpen ? '收起' : '新建配置' }}</button>
         </h4>
-        <div class="row">
-          <span class="chip">{{ sys?.model || '未配模型' }}</span>
-          <span class="chip">{{ sys?.effort || '未配强度' }}</span>
-          <span class="chip" :class="{ gw: sysHasGateway }">
-            {{ sysHasGateway ? '已配系统网关' : '未配系统网关' }}</span>
-          <span v-if="sys?.updated" class="chip dim">更新于 {{ fmtTime(sys.updated) }}</span>
+        <p class="note">系统里可以有多条命名配置，角色在下拉里选一条；「默认」那条是角色没选
+          （或选的已删除）时的兜底。角色自己填了的字段仍然优先生效——选择与直配并存。</p>
+        <div v-for="p in profiles" :key="p.id" class="pfrow">
+          <div class="row">
+            <b>{{ p.name }}</b>
+            <span v-if="p.is_default" class="chip">默认</span>
+            <span class="spacer" />
+            <button v-if="!p.is_default" class="btn sec mini" @click="setDefaultPf(p)">设为默认</button>
+            <button class="btn sec mini" @click="editProfile(p)">编辑</button>
+            <button class="btn sec mini" :disabled="pfProbing" @click="probeRow(p)">
+              {{ pfProbing ? '测试中…' : '测试' }}</button>
+            <button class="btn danger mini" @click="delProfile(p)">删除</button>
+          </div>
+          <div class="row">
+            <span class="chip">{{ p.model || '未配模型' }}</span>
+            <span class="chip">{{ p.effort || '未配强度' }}</span>
+            <span class="chip" :class="{ gw: pfHasGateway(p) }">
+              {{ pfHasGateway(p) ? '已配网关' : '未配网关' }}</span>
+            <span v-if="p.auth_token_set" class="chip dim">Bearer ····{{ p.auth_token_hint }}</span>
+            <span v-if="p.api_key_set" class="chip dim">x-api-key ····{{ p.api_key_hint }}</span>
+            <span v-if="p.updated" class="chip dim">更新于 {{ fmtTime(p.updated) }}</span>
+          </div>
+          <div v-if="p.base_url" class="note" style="margin:0">{{ p.base_url }}</div>
         </div>
-        <p class="note">所有员工的大模型默认值：角色表单里留空的模型 / 思考强度 / 网关字段跟随这里；
-          角色自己填了就用角色自己的。</p>
-        <template v-if="sysOpen">
+        <p v-if="!profiles.length" class="note">还没有任何配置：新建一条给角色选；不建也行，
+          角色留空网关字段就直接用 <code>claude</code> 自己已有的配置。</p>
+        <template v-if="pfOpen">
+          <h4>{{ pfEditId ? `编辑配置：${pfStored?.name || ''}` : '新建配置' }}</h4>
           <div class="two">
             <div class="field">
-              <label>默认模型</label>
-              <input v-model="sysForm.model" list="model-presets" placeholder="Fast / claude-sonnet-4-5" />
+              <label>名字（{{ pfEditId ? '可改名，全库唯一' : '必填，全库唯一' }}）</label>
+              <input v-model="pfForm.name" @input="pfDirty.name = true" placeholder="如 主力网关 / 备用渠道" />
             </div>
             <div class="field">
-              <label>默认思考强度</label>
-              <input v-model="sysForm.effort" list="effort-presets" placeholder="medium" />
+              <label>模型（可留空）</label>
+              <input v-model="pfForm.model" list="model-presets" @input="pfDirty.model = true"
+                     placeholder="Fast / claude-sonnet-4-5" />
             </div>
           </div>
-          <div class="field">
-            <label>Base URL</label>
-            <input v-model="sysForm.base_url" placeholder="https://gateway:4443" autocomplete="off" />
-            <p v-if="sysBaseUrlBad" class="warn">要用 http:// 或 https:// 开头，不能有空格，
-              也不要把密钥写进网址（https://密钥@网关 这种一律拒收）。</p>
+          <div class="two">
+            <div class="field">
+              <label>思考强度（可留空）</label>
+              <input v-model="pfForm.effort" list="effort-presets" @input="pfDirty.effort = true"
+                     placeholder="medium" />
+            </div>
+            <div class="field">
+              <label>Base URL（可留空）</label>
+              <input v-model="pfForm.base_url" autocomplete="off" @input="pfDirty.base_url = true"
+                     placeholder="https://gateway:4443" />
+              <p v-if="pfBaseUrlBad" class="warn">要用 http:// 或 https:// 开头，不能有空格，
+                也不要把密钥写进网址（https://密钥@网关 这种一律拒收）。</p>
+            </div>
           </div>
           <div class="field">
             <div class="lb">
               <label>Auth Token（Bearer）</label>
-              <button v-if="sys?.auth_token_set || sysCleared.token" class="btn sec mini"
-                      @click="clearSys('token')">{{ sysCleared.token ? '撤销清除' : '清除' }}</button>
+              <button v-if="pfStored?.auth_token_set || pfCleared.token" class="btn sec mini"
+                      @click="clearPf('token')">{{ pfCleared.token ? '撤销清除' : '清除' }}</button>
             </div>
-            <input type="password" v-model="sysForm.auth_token" autocomplete="new-password"
-                   @input="sysCleared.token = false"
-                   :placeholder="sysSecretHint(!!sys?.auth_token_set, sys?.auth_token_hint || '')" />
-            <p v-if="sysCleared.token" class="warn">保存后系统不再自带 Bearer，
+            <input type="password" v-model="pfForm.auth_token" autocomplete="new-password"
+                   @input="pfCleared.token = false"
+                   :placeholder="pfSecretHint(!!pfStored?.auth_token_set, pfStored?.auth_token_hint || '')" />
+            <p v-if="pfCleared.token" class="warn">保存后这条配置不再自带 Bearer，
               跟随它的角色改用 claude 已有的配置。</p>
           </div>
           <div class="field">
             <div class="lb">
               <label>API Key（x-api-key）</label>
-              <button v-if="sys?.api_key_set || sysCleared.key" class="btn sec mini"
-                      @click="clearSys('key')">{{ sysCleared.key ? '撤销清除' : '清除' }}</button>
+              <button v-if="pfStored?.api_key_set || pfCleared.key" class="btn sec mini"
+                      @click="clearPf('key')">{{ pfCleared.key ? '撤销清除' : '清除' }}</button>
             </div>
-            <input type="password" v-model="sysForm.api_key" autocomplete="new-password"
-                   @input="sysCleared.key = false"
-                   :placeholder="sysSecretHint(!!sys?.api_key_set, sys?.api_key_hint || '')" />
-            <p v-if="sysCleared.key" class="warn">保存后系统不再自带 x-api-key，
+            <input type="password" v-model="pfForm.api_key" autocomplete="new-password"
+                   @input="pfCleared.key = false"
+                   :placeholder="pfSecretHint(!!pfStored?.api_key_set, pfStored?.api_key_hint || '')" />
+            <p v-if="pfCleared.key" class="warn">保存后这条配置不再自带 x-api-key，
               跟随它的角色改用 claude 已有的配置。</p>
           </div>
           <div class="tools">
-            <button class="btn" :disabled="sysSaving || sysBaseUrlBad" @click="saveSys">
-              {{ sysSaving ? '保存中…' : '保存系统默认' }}</button>
-            <button class="btn sec" :disabled="sysProbing || sysBaseUrlBad" @click="probeSys">
-              {{ sysProbing ? '测试中…' : '测试连通性' }}</button>
-            <span v-if="sysProbe" class="note">
-              {{ fmtTime(sysProbe.checked_at) }} · {{ sysProbe.probed.base_url || '未配网关' }}</span>
-          </div>
-          <div v-if="sysProbe" class="probe" :class="sysProbeCls">
-            <div class="prow"><b>{{ sysProbeLabel }}</b><span class="pr">{{ sysProbe.latency_ms }} ms</span></div>
-            <div class="pdet">{{ sysProbe.detail }}</div>
-            <div class="pmeta">stage={{ sysProbe.stage }}<template v-if="sysProbe.status !== null">
-              · HTTP {{ sysProbe.status }}</template> · 模型 {{ sysProbe.probed.model || '—' }}
-              · 密钥 {{ sysProbe.probed.has_auth ? '已带上' : '未带' }}</div>
+            <button class="btn" :disabled="pfSaving || !pfForm.name.trim() || pfBaseUrlBad" @click="saveProfile">
+              {{ pfSaving ? '保存中…' : (pfEditId ? '保存' : '保存并测试') }}</button>
+            <button v-if="pfEditId" class="btn sec" :disabled="pfProbing || pfBaseUrlBad" @click="probeEditing">
+              {{ pfProbing ? '测试中…' : '测试连通性' }}</button>
           </div>
         </template>
-        <!-- 预设下拉放系统卡片里（它永远在 DOM）：放角色编辑抽屉内的话，抽屉一关，
-             系统表单的 model/effort 输入就丢了 datalist -->
+        <!-- 探针结果放在表单外：行内「测试」表单没开也要看得到；「保存并测试」先落库再探，
+             表单已经收起，结果不能跟着一起消失 -->
+        <div v-if="pfProbe" class="pfprobe">
+          <span class="note">
+            {{ fmtTime(pfProbe.checked_at) }} · {{ pfProbe.probed.base_url || '未配网关' }}</span>
+          <div class="probe" :class="pfProbeCls">
+            <div class="prow"><b>{{ pfProbeLabel }}</b><span class="pr">{{ pfProbe.latency_ms }} ms</span></div>
+            <div class="pdet">{{ pfProbe.detail }}</div>
+            <div class="pmeta">stage={{ pfProbe.stage }}<template v-if="pfProbe.status !== null">
+              · HTTP {{ pfProbe.status }}</template> · 模型 {{ pfProbe.probed.model || '—' }}
+              · 密钥 {{ pfProbe.probed.has_auth ? '已带上' : '未带' }}</div>
+          </div>
+        </div>
+        <!-- 预设下拉放配置卡片里（它永远在 DOM）：放角色编辑抽屉内的话，抽屉一关，
+             配置表单的 model/effort 输入就丢了 datalist -->
         <datalist id="model-presets"><option v-for="m in MODEL_PRESETS" :key="m" :value="m" /></datalist>
         <datalist id="effort-presets"><option v-for="m in EFFORT_PRESETS" :key="m" :value="m" /></datalist>
       </div>
@@ -523,7 +674,8 @@ onMounted(() => {
             <button class="btn sec" @click="open(r)">编辑</button>
             <button class="btn danger" @click="del(r)">删除</button>
           </h4>
-          <div class="row"><span class="chip">{{ r.model || '跟随系统' }}</span><span class="chip">{{ r.effort || '跟随系统' }}</span>
+          <div class="row"><span class="chip">{{ r.model || '跟随配置' }}</span><span class="chip">{{ r.effort || '跟随配置' }}</span>
+            <span class="chip dim">配置={{ profileName(r) }}</span>
             <span class="chip">{{ r.permission_mode }}</span>
             <span class="chip">{{ r.allowed_tools.length }} 工具</span>
             <span class="chip" :class="{ gw: !!r.base_url || !!r.auth_token_set || !!r.api_key_set }">
@@ -542,16 +694,25 @@ onMounted(() => {
         <label>名字（存进本地库，是主键）</label>
         <input v-model="editing.name" :disabled="!isNew" placeholder="如 dev / writer / ops" />
       </div>
+      <div class="field">
+        <label>大模型配置</label>
+        <select v-model.number="editing.llm_profile_id">
+          <option :value="0">跟随系统默认{{ defaultProfile ? `（当前 ${defaultProfile.name}）` : '' }}</option>
+          <option v-for="p in profiles" :key="p.id" :value="p.id">
+            {{ p.name }}{{ p.is_default ? '（默认）' : '' }}</option>
+        </select>
+        <p class="note">选一条配置当底子；下面自己填了的模型 / 网关字段仍然优先生效（逐字段覆盖）。</p>
+      </div>
       <div class="two">
         <div class="field">
           <label>模型（可自填网关侧的名字）</label>
           <input v-model="editing.model" list="model-presets"
-                 :placeholder="sys?.model ? `留空跟随系统（当前 ${sys.model}）` : '留空跟随系统'" />
+                 :placeholder="editingProfile?.model ? `留空跟随所选配置（当前 ${editingProfile.model}）` : '留空跟随所选配置'" />
         </div>
         <div class="field">
           <label>思考强度（可自定义）</label>
           <input v-model="editing.effort" list="effort-presets"
-                 :placeholder="sys?.effort ? `留空跟随系统（当前 ${sys.effort}）` : '留空跟随系统'" />
+                 :placeholder="editingProfile?.effort ? `留空跟随所选配置（当前 ${editingProfile.effort}）` : '留空跟随所选配置'" />
         </div>
       </div>
       <div class="two">
@@ -594,8 +755,8 @@ onMounted(() => {
       </div>
 
       <h3>上游网关</h3>
-      <p class="note">填了就只影响这一个角色；留空则跟随系统级配置
-        （上面的「系统级模型配置」卡片；系统也没配时用 <code>claude</code> 自己已有的配置）。</p>
+      <p class="note">填了就只影响这一个角色，逐字段覆盖所选的大模型配置；留空则跟随所选配置
+        （没选时用「大模型配置」卡片里的默认那条；配置也没配时用 <code>claude</code> 自己已有的配置）。</p>
       <div class="field">
         <label>Base URL<span v-if="!editing.base_url.trim()" class="dim">（未配置）</span></label>
         <input v-model="editing.base_url" placeholder="https://gateway:4443" autocomplete="off" />
@@ -611,8 +772,8 @@ onMounted(() => {
         <input type="password" v-model="editing.auth_token" autocomplete="new-password"
                @input="tokenCleared = false"
                :placeholder="secretHint(editing.auth_token_set, editing.auth_token_hint)" />
-        <p v-if="tokenCleared" class="warn">保存后这个角色不再自带 Bearer，改用系统默认
-          （系统也没配时用 claude 已有的配置）。</p>
+        <p v-if="tokenCleared" class="warn">保存后这个角色不再自带 Bearer，改用所选的大模型配置
+          （配置也没配时用 claude 已有的配置）。</p>
       </div>
       <div class="field">
         <div class="lb">
@@ -623,12 +784,12 @@ onMounted(() => {
         <input type="password" v-model="editing.api_key" autocomplete="new-password"
                @input="keyCleared = false"
                :placeholder="secretHint(editing.api_key_set, editing.api_key_hint)" />
-        <p v-if="keyCleared" class="warn">保存后这个角色不再自带 x-api-key，改用系统默认
-          （系统也没配时用 claude 已有的配置）。</p>
+        <p v-if="keyCleared" class="warn">保存后这个角色不再自带 x-api-key，改用所选的大模型配置
+          （配置也没配时用 claude 已有的配置）。</p>
       </div>
       <div v-if="!hasOwnKey" class="note">
-        <template v-if="sysHasGateway">这个角色没填自己的密钥：测试与运行都会用系统网关的密钥。</template>
-        <template v-else>还没填这个角色的密钥，也还没配系统网关，测不了：填一把密钥再试。</template>
+        <template v-if="editingHasGateway">这个角色没填自己的密钥：测试与运行都会用所选配置的网关与密钥。</template>
+        <template v-else>这个角色和它选的大模型配置都没配网关密钥，测不了：填一把密钥再试。</template>
       </div>
 
       <h3>连通性测试</h3>
@@ -681,6 +842,10 @@ onMounted(() => {
 /* 只写本组件需要的东西，颜色沿用 styles.css 里 pill / msg 已经用过的那几档。 */
 .panel { width: 430px; }
 .syscard { margin-bottom: 12px; }
+.pfrow { border: 1px solid var(--line); border-radius: 9px; padding: 8px 10px; margin-bottom: 6px; }
+.pfrow .row { margin: 2px 0; }
+.pfrow b { font-size: 13px; }
+.pfprobe { margin-top: 6px; }
 .chip.dim { color: #6f7889; background: transparent; }
 .chip.gw { color: #93c5fd; background: #141f33; }
 .goal { margin-top: 8px; font-size: 12.5px; color: var(--fg); }
