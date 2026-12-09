@@ -1,7 +1,12 @@
 <script setup lang="ts">
-import { computed, onBeforeUnmount, onMounted, ref } from 'vue'
+import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import { api, subscribe } from '../api/client'
 import type { Member, Message, Status, WorkFile } from '../types'
+
+// App 壳传进来的「当前页签是不是群聊」：窄屏浮动按钮只在群聊页出现
+const props = defineProps<{ active?: boolean }>()
+// 空态引导去角色包页创建，App 壳负责切页签
+const emit = defineEmits<{ (e: 'goRoles'): void }>()
 
 // 与后端 config.HUMAN_SENDER 默认值一致：界面靠它区分老板发言与员工发言
 const HUMAN = '老板'
@@ -12,16 +17,33 @@ const status = ref<Status | null>(null)
 const files = ref<WorkFile[]>([])
 const live = ref(false)
 const sending = ref(false)
+const connecting = ref(false) // 手动「重试连接」进行中
 const error = ref('')
+const sideOpen = ref(false)   // 窄屏（≤900px）状态侧栏抽屉的开合
+const showJump = ref(false)   // 上翻读历史时浮出「回到底部」
 
 let stop: (() => void) | null = null
 let poll: number | null = null
 let scrollQueued = false
 const log = ref<HTMLElement | null>(null)
 
+// 窄屏断点与全局样式一致（≤900px 侧栏变覆盖式抽屉）；拖宽窗口时自动收起，避免遮罩残留
+const wideMq = window.matchMedia('(min-width: 901px)')
+const onWide = () => {
+  if (wideMq.matches) sideOpen.value = false
+}
+// Esc 也能收起侧栏抽屉
+const onKey = (e: KeyboardEvent) => {
+  if (e.key === 'Escape' && sideOpen.value) sideOpen.value = false
+}
+
 const byId = new Set<string>()
 function push(m: Message) {
   if (byId.has(m.id)) return
+  // 追加前先记贴底状态：只有本来就在底部附近（距底 ≤80px）才自动跟随最新；
+  // 用户上翻读历史时不打扰，改为浮出「回到底部」按钮
+  const el = log.value
+  const stick = !el || el.scrollHeight - el.scrollTop - el.clientHeight < 80
   byId.add(m.id)
   msgs.value.push(m)
   if (msgs.value.length > 400) {
@@ -32,8 +54,29 @@ function push(m: Message) {
   scrollQueued = true
   requestAnimationFrame(() => {
     scrollQueued = false
+    if (stick && log.value) log.value.scrollTop = log.value.scrollHeight
+    else updateJump()
+  })
+}
+
+// 老板自己发言后强制回底：这是他主动的动作，无论之前翻到哪都跟着最新一条
+function forceBottom() {
+  showJump.value = false
+  requestAnimationFrame(() => {
     if (log.value) log.value.scrollTop = log.value.scrollHeight
   })
+}
+
+// 距底 ≥80px 就浮出回底按钮，贴底则收起
+function updateJump() {
+  const el = log.value
+  if (!el) return
+  showJump.value = el.scrollHeight - el.scrollTop - el.clientHeight >= 80
+}
+
+function jumpToBottom() {
+  showJump.value = false
+  if (log.value) log.value.scrollTop = log.value.scrollHeight
 }
 
 function cls(m: Message) {
@@ -41,7 +84,12 @@ function cls(m: Message) {
   if (m.kind === 'sys') return 'sys'
   return m.sender === HUMAN ? 'human' : 'ai'
 }
-const time = (ts: string) => ts.slice(11, 19)
+
+// 后端给的是 UTC ISO，直接截字符串会在东八区少显示 8 小时；与 Roles 的 fmtTime 同口径
+function time(ts: string) {
+  const d = new Date(ts)
+  return Number.isNaN(d.getTime()) ? ts : d.toLocaleTimeString()
+}
 const partsCache = new Map<string, { t: string; at: boolean }[]>()
 function parts(text: string) {
   // 高亮 @角色名：同一段文本随每次状态刷新重复渲染，切一次存下来即可
@@ -52,6 +100,20 @@ function parts(text: string) {
     partsCache.set(text, p)
   }
   return p
+}
+
+// 身份色相：按名字哈希 0~7，喂给 .avatar / .msg.ai 左边条 / .mbar / .mrow b（设计系统配方）
+const hue = (name: string) => [...name].reduce((h, c) => (h * 31 + c.charCodeAt(0)) >>> 0, 0) % 8
+// monogram 头像文字：取名字前两字
+const monogram = (name: string) => [...name].slice(0, 2).join('')
+
+// 回车族发送：Enter / Ctrl+Enter / Cmd+Enter 都发，Shift+Enter 留给换行；
+// 输入法组词中的回车（isComposing / keyCode 229）不算，不然组词被打断还会发错内容
+function onEnter(e: KeyboardEvent) {
+  if (e.key !== 'Enter' || e.shiftKey) return
+  if (e.isComposing || e.keyCode === 229) return
+  e.preventDefault()
+  say(draft.value)
 }
 
 async function refreshStatus() {
@@ -84,6 +146,7 @@ async function say(text: string) {
     draft.value = ''
     await tick()
     refreshStatus()
+    forceBottom()
   } catch (e) {
     error.value = `发送失败：${(e as Error).message}（后端在跑吗？uv run loveless api）`
   } finally {
@@ -103,13 +166,26 @@ async function tick() {
   }
 }
 
+// 手动重试：补拉一次消息与状态，成功即清掉离线提示（error 由 tick 自己清）
+async function retry() {
+  connecting.value = true
+  try {
+    await tick()
+    await refreshStatus()
+  } finally {
+    connecting.value = false
+  }
+}
+
 onMounted(async () => {
-  const first = await api.messages().catch(() => null)
+  const first = await api.messages().catch((e) => {
+    // 具体原因写进 error，首屏空态块里配启动命令 + 重试按钮
+    error.value = `连不上后端：${(e as Error).message}`
+    return null
+  })
   if (first) {
     first.messages.forEach(push)
     live.value = true
-  } else {
-    error.value = '连不上后端。先跑：uv run loveless api'
   }
   stop = subscribe(
     (m) => {
@@ -131,12 +207,24 @@ onMounted(async () => {
     refreshStatus()
     if (!live.value) void tick()
   }, 4000) as unknown as number
+  wideMq.addEventListener('change', onWide)
+  window.addEventListener('keydown', onKey)
 })
+
+// 切去角色包页时收起抽屉，回来不带着遮罩
+watch(
+  () => props.active,
+  (v) => {
+    if (!v) sideOpen.value = false
+  },
+)
 
 onBeforeUnmount(() => {
   stop?.()
   if (poll) clearInterval(poll)
   if (statusDue !== null) clearTimeout(statusDue)
+  wideMq.removeEventListener('change', onWide)
+  window.removeEventListener('keydown', onKey)
 })
 
 const members = computed(() => status.value?.members ?? [])
@@ -173,6 +261,13 @@ const receipts = computed(() => {
 })
 const NO_RECEIPT = { read: [], unread: [] }
 const receipt = (m: Message) => receipts.value.get(m.seq) ?? NO_RECEIPT
+
+// 回执名单最多亮 3 人，其余折成「等 N 人」；全量名单挂在 title 里，信息不丢
+function rcptLine(names: string[]) {
+  if (names.length <= 3) return names.join(' ')
+  return `${names.slice(0, 3).join(' ')} 等 ${names.length} 人`
+}
+
 const ago = (ts: string) => {
   if (!ts) return '从没说过话'
   const s = (Date.now() - new Date(ts).getTime()) / 1000
@@ -188,67 +283,104 @@ function barWidth(x: Member) {
   if (!latest) return '0%'
   return `${Math.min(100, Math.round((x.read_seq / latest) * 100))}%`
 }
+
+// 长路径只显示「…/末两级目录/文件名」，全路径挂 title
+function shortPath(p: string) {
+  const segs = p.split(/[\\/]/).filter(Boolean)
+  if (segs.length <= 3) return p
+  return '…/' + segs.slice(-3).join('/')
+}
+// 文件大小人话化：B / KB / MB，走等宽右对齐不抖动
+function fileSize(n: number) {
+  if (n < 1024) return `${n} B`
+  if (n < 1024 * 1024) return `${(n / 1024).toFixed(1)} KB`
+  return `${(n / 1024 / 1024).toFixed(1)} MB`
+}
 </script>
 
 <template>
   <div class="body">
     <div class="main">
-      <div ref="log" class="log">
-        <p v-if="error" class="msg err">{{ error }}</p>
+      <div ref="log" class="log" role="log" aria-label="群聊消息" @scroll="updateJump">
+        <!-- 首次连不上：给启动命令 + 重试按钮，别让用户干瞪眼 -->
+        <div v-if="error && !msgs.length" class="empty log-empty">
+          <p>连不上后端，先把服务跑起来：</p>
+          <p><code>uv run loveless api</code></p>
+          <p class="dim">{{ error }}</p>
+          <button class="btn" :disabled="connecting" @click="retry">重试连接</button>
+        </div>
+        <p v-else-if="error" class="msg err">{{ error }}</p>
+
         <div v-for="m in msgs" :key="m.id" :class="['msg', cls(m)]">
           <div class="head">
+            <span v-if="cls(m) === 'ai'" :class="['avatar', `hue-${hue(m.sender)}`]">{{ monogram(m.sender) }}</span>
             <b>{{ m.sender }}</b>
             <span>{{ time(m.ts) }}</span>
-            <span v-if="m.meta.chain" class="cost">L{{ m.meta.chain }}</span>
+            <span v-if="m.meta.chain" class="dim">L{{ m.meta.chain }}</span>
             <span v-if="m.meta.cost_usd" class="cost">${{ m.meta.cost_usd.toFixed(4) }}</span>
           </div>
           <div class="text">
             <span v-for="(p, i) in parts(m.body)" :key="i" :class="{ at: p.at }">{{ p.t }}</span>
           </div>
-          <div v-if="m.kind === 'msg' && members.length" class="receipt">
-            <span v-if="receipt(m).read.length" class="rd" :title="'已读：' + receipt(m).read.join('、')">✓ {{ receipt(m).read.join(' ') }}</span>
-            <span v-if="receipt(m).unread.length" class="unr">未读 {{ receipt(m).unread.join(' ') }}</span>
-            <span v-if="!receipt(m).read.length && !receipt(m).unread.length" class="unr">—</span>
+          <div
+            v-if="m.kind === 'msg' && members.length && (receipt(m).read.length || receipt(m).unread.length)"
+            class="receipt"
+          >
+            <span v-if="receipt(m).read.length" class="rd" :title="'已读：' + receipt(m).read.join('、')">
+              ✓ {{ rcptLine(receipt(m).read) }}
+            </span>
+            <span v-if="receipt(m).unread.length" class="unr" :title="'未读：' + receipt(m).unread.join('、')">
+              未读 {{ rcptLine(receipt(m).unread) }}
+            </span>
           </div>
         </div>
       </div>
 
+      <!-- 上翻读历史时新消息不打扰，浮钮一键回底 -->
+      <button v-if="showJump" class="jump" @click="jumpToBottom">↓ 回到底部</button>
+
+      <!-- 断线横幅：SSE 断了靠轮询兜底，但得让老板知道消息停更了 -->
+      <div v-if="!live && msgs.length" class="banner">连接中断，正在每 4 秒重试…</div>
+
       <div class="composer">
         <textarea
           v-model="draft"
-          placeholder="以老板身份发言；用 @角色名 点名，不点名则交给组长。Ctrl+Enter 发送"
-          @keydown.ctrl.enter.prevent="say(draft)"
-          @keydown.meta.enter.prevent="say(draft)"
+          placeholder="以老板身份发言；用 @角色名 点名，不点名则交给组长。Enter 发送，Shift+Enter 换行"
+          @keydown="onEnter"
         />
         <button class="btn sec" :disabled="sending" @click="say('请各位汇报当前进展、产出与阻塞。')">催进度</button>
         <button class="btn" :disabled="sending || !draft.trim()" @click="say(draft)">发送</button>
       </div>
     </div>
 
-    <aside class="side">
+    <!-- 窄屏侧栏抽屉的遮罩：点遮罩关闭 -->
+    <div v-if="sideOpen" class="mask" @click="sideOpen = false" />
+
+    <aside :class="['side', { open: sideOpen }]">
       <h3>运行</h3>
       <div class="row">
         <span :class="['dot', supLive ? 'on' : '']" />
         {{ supLive ? '调度器在跑' : '调度器未启动' }}
-        <span class="r">{{ status?.room ?? '' }}</span>
+        <span v-if="status?.room" class="r" :title="status?.room">{{ status?.room }}</span>
       </div>
       <p v-if="status && !supLive" class="hint">
         员工现在不会醒来。跑 <code>uv run loveless start</code>
       </p>
-      <div class="row" v-if="status">
-        轮次 {{ status.totals.turns }} · 消息 {{ status.totals.messages }}
-        <span class="r">${{ status.totals.cost_usd }}</span>
-      </div>
-      <div class="row" v-if="status">
-        并发 {{ status.concurrency }} · 接力上限 {{ status.max_chain }}
-        <span class="r">群内 #{{ status.latest_seq }}</span>
+      <div v-if="status" class="metrics">
+        <div><b class="mono">{{ status.totals.turns }}</b><span>总轮次</span></div>
+        <div><b class="mono">{{ status.totals.messages }}</b><span>消息数</span></div>
+        <div><b class="mono">${{ status.totals.cost_usd }}</b><span>总成本</span></div>
+        <div><b class="mono">#{{ status.latest_seq }}</b><span>群内序号</span></div>
+        <div><b class="mono">{{ status.concurrency }}</b><span>并发</span></div>
+        <div><b class="mono">{{ status.max_chain }}</b><span>接力上限</span></div>
       </div>
 
       <h3>员工状态</h3>
-      <div class="member" v-for="x in members" :key="x.name">
+      <div v-for="x in members" :key="x.name" :class="['member', `hue-${hue(x.name)}`]">
         <div class="mrow">
+          <span class="avatar">{{ monogram(x.name) }}</span>
           <span :class="['pill', st(x.status).c]">{{ st(x.status).t }}</span>
-          <b>{{ x.name }}</b>
+          <b :title="x.name">{{ x.name }}</b>
           <span class="r">{{ ago(x.last_spoke) }}</span>
         </div>
         <div class="mbar"><i :style="{ width: barWidth(x) }" /></div>
@@ -258,26 +390,78 @@ function barWidth(x: Member) {
           <span v-if="x.detail" class="det" :title="x.detail">{{ x.detail }}</span>
         </div>
       </div>
-      <p v-if="!members.length" class="hint">还没有角色包</p>
+      <div v-if="!members.length" class="empty">
+        <p>还没有角色包，先去创建第一个 AI 员工。</p>
+        <button class="btn sec mini" @click="emit('goRoles')">去角色包页创建</button>
+      </div>
 
-      <div class="tools" v-if="members.length">
+      <div v-if="members.length" class="tools">
         <button class="btn sec" @click="api.wake()">全员汇报</button>
       </div>
 
       <h3>进行中的轮次</h3>
       <div v-for="t in running" :key="t.id" class="row">
         <span class="dot on" /> {{ t.who }}
-        <span class="r">{{ t.trigger.slice(0, 14) }}</span>
+        <span class="r" :title="t.trigger">{{ t.trigger }}</span>
       </div>
-      <p v-if="!running.length" class="hint">空闲</p>
+      <p v-if="!running.length" class="hint">空闲。点名 @某位员工 或直接交代任务，轮次就会开起来。</p>
 
       <h3>工作目录产出</h3>
       <div class="files">
         <div v-for="f in files.slice(0, 40)" :key="f.path">
-          {{ f.path }} <span class="r">{{ f.size }}B</span>
+          <span class="fp" :title="f.path">{{ shortPath(f.path) }}</span>
+          <span class="r">{{ fileSize(f.size) }}</span>
         </div>
-        <div v-if="!files.length">（空）</div>
       </div>
+      <p v-if="!files.length" class="hint">还没有产出。员工跑完任务后，工作目录里的文件会出现在这里。</p>
     </aside>
+
+    <!-- 窄屏唤出状态侧栏的浮动按钮（≤900px 才由全局样式显示） -->
+    <button v-show="active" class="fab" @click="sideOpen = !sideOpen">状态</button>
   </div>
 </template>
+
+<style scoped>
+/* 双字 monogram 在 22px 圆标里排不下默认字号，压一档 */
+.avatar {
+  font-size: 10px;
+}
+
+/* 运行指标块：两列小仪表，数值等宽放大、标签弱化 */
+.metrics {
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  gap: 4px 8px;
+  margin: 4px 0 8px;
+}
+.metrics > div {
+  display: flex;
+  flex-direction: column;
+  min-width: 0;
+  padding: 6px 10px;
+  background: var(--well);
+  border: 1px solid var(--line-soft);
+  border-radius: var(--r-m);
+}
+.metrics b {
+  font-size: 15px;
+  font-weight: 600;
+  color: var(--fg);
+}
+.metrics > div span {
+  font-size: 11.5px;
+  color: var(--mut);
+}
+
+/* 首连失败的空态在消息区里居中，别顶在左上角 */
+.log-empty {
+  margin: auto;
+  align-self: center;
+  max-width: 460px;
+}
+
+/* 空态里的段落节奏：p 默认外边距太大 */
+.empty p {
+  margin: 4px 0 12px;
+}
+</style>
