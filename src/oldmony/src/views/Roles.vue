@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, onMounted, ref } from 'vue'
+import { computed, nextTick, onBeforeUnmount, onMounted, ref } from 'vue'
 import { api } from '../api/client'
 import type { LLMProfilePatch, LLMProfilePublic, ProbeResult, Role, RolePatch } from '../types'
 
@@ -21,6 +21,18 @@ const STAGE_TEXT: Record<string, string> = {
   invalid: '配置不完整',
 }
 
+// toast 统一出口：每次弹都重置 4 秒计时器。旧代码只在挂载时排过一次 setTimeout，
+// 挂载 4 秒之后的任何 toast 都没有自己的消失计时器，会一直钉在屏幕上。
+const toast = ref('')
+const bad = ref(false)
+let toastTimer = 0
+function showToast(msg: string, isBad = false) {
+  toast.value = msg
+  bad.value = isBad
+  clearTimeout(toastTimer)
+  toastTimer = window.setTimeout(() => (toast.value = ''), 4000)
+}
+
 // 编辑态 = 读视图 + 两个只写不读的密钥草稿（后端永不回传原文，所以初值只能是空）。
 interface Form extends Role {
   auth_token: string
@@ -30,8 +42,6 @@ interface Form extends Role {
 const roles = ref<Role[]>([])
 const editing = ref<Form | null>(null)
 const isNew = ref(false)
-const toast = ref('')
-const bad = ref(false)
 const saving = ref(false)
 
 // 密钥三态：草稿空 + 没点清除 => body 里干脆不带这个键（保持原值）；
@@ -100,8 +110,7 @@ async function load() {
   try {
     roles.value = (await api.roles()).roles
   } catch (e) {
-    toast.value = `读取失败：${(e as Error).message}`
-    bad.value = true
+    showToast(`读取失败：${(e as Error).message}`, true)
   }
 }
 
@@ -113,8 +122,15 @@ const profiles = ref<LLMProfilePublic[]>([])
 const pfOpen = ref(false)
 const pfEditId = ref(0)      // 0 = 新建；>0 = 正在编辑这条配置
 const pfSaving = ref(false)
+// 探针 busy 按「目标」拆开：pfProbingId 管列表行（知道是哪一行在测），pfProbing 管
+// 编辑表单里那一颗。pfBusy 是两者的合成，全局同时只放行一个探针（后端对同一条配置
+// 本来也只让测一个），但按钮文案只亮在真正在测的那颗上。
 const pfProbing = ref(false)
-const pfProbe = ref<ProbeResult | null>(null)
+const pfProbingId = ref<number | null>(null)
+const pfBusy = computed(() => pfProbing.value || pfProbingId.value !== null)
+// 探针结果按出处分开挂：行内结果跟着行走（表单开关都不影响它），编辑态结果跟着抽屉走。
+const pfRowProbe = ref<{ id: number; res: ProbeResult } | null>(null)
+const pfEditProbe = ref<ProbeResult | null>(null)
 // 编辑态只带可写字段；密钥是只写不读的草稿，初值只能是空。
 const pfForm = ref({ name: '', model: '', effort: '', base_url: '', auth_token: '', api_key: '' })
 // 正在编辑的那条的库值：密钥占位与「清除」按钮的显隐要它（新建时为 null）。
@@ -160,7 +176,7 @@ async function loadProfiles() {
       r.llm_profile_id = 0
     }
   } catch (e) {
-    toast.value = `大模型配置读取失败：${(e as Error).message}`
+    showToast(`大模型配置读取失败：${(e as Error).message}`)
   }
 }
 
@@ -168,25 +184,28 @@ function openPfNew() {
   pfEditId.value = 0
   pfStored.value = null
   pfOpen.value = true
-  pfProbe.value = null
+  pfEditProbe.value = null
   pfCleared.value = { token: false, key: false }
   pfDirty.value = { name: false, model: false, effort: false, base_url: false }
   pfForm.value = { name: '', model: '', effort: '', base_url: '', auth_token: '', api_key: '' }
+  focusIntoDrawer()
 }
 
 function editProfile(p: LLMProfilePublic) {
   pfEditId.value = p.id
   pfStored.value = p
   pfOpen.value = true
-  pfProbe.value = null
+  pfEditProbe.value = null
   pfCleared.value = { token: false, key: false }
   pfDirty.value = { name: false, model: false, effort: false, base_url: false }
   pfForm.value = { name: p.name, model: p.model, effort: p.effort, base_url: p.base_url, auth_token: '', api_key: '' }
+  focusIntoDrawer()
 }
 
 function closePf() {
   pfOpen.value = false
-  pfProbe.value = null
+  pfEditProbe.value = null
+  giveFocusBack()
 }
 
 // 新建没有「保持原值」可言：表单里有什么就存什么。名字必填由保存按钮禁用兜一道，
@@ -227,23 +246,21 @@ function pfBody(): LLMProfilePatch {
 async function saveProfile() {
   if (pfBaseUrlBad.value || !pfForm.value.name.trim()) return
   pfSaving.value = true
-  bad.value = false
   try {
     if (pfEditId.value) {
       const p = await api.updateLLMProfile(pfEditId.value, pfBody())
-      toast.value = `配置已保存：${p.name}`
+      showToast(`配置已保存：${p.name}`)
       await loadProfiles()
       closePf()
     } else {
       const p = await api.createLLMProfile(pfCreateBody())
       await loadProfiles()
       closePf()
-      toast.value = `配置已新建：${p.name}，正在测试连通性…`
+      showToast(`配置已新建：${p.name}，正在测试连通性…`)
       await probeRow(p)       // 新建态没有 pid 可探：先落库拿到 id，再按库值探
     }
   } catch (e) {
-    bad.value = true
-    toast.value = `保存失败：${(e as Error).message}`    // 重名 / 缺名等 400 文案在这里透出
+    showToast(`保存失败：${(e as Error).message}`, true)   // 重名 / 缺名等 400 文案在这里透出
   } finally {
     pfSaving.value = false
   }
@@ -251,13 +268,13 @@ async function saveProfile() {
 
 // 编辑态探针：探「这份表单保存后会是什么」，body 按 pfBody 的三态只带动过的字段。
 async function probeEditing() {
-  if (!pfEditId.value || pfProbing.value || pfBaseUrlBad.value) return
+  if (!pfEditId.value || pfBusy.value || pfBaseUrlBad.value) return
   pfProbing.value = true
-  pfProbe.value = null
+  pfEditProbe.value = null
   try {
-    pfProbe.value = await api.probeLLMProfile(pfEditId.value, pfBody())
+    pfEditProbe.value = await api.probeLLMProfile(pfEditId.value, pfBody())
   } catch (e) {
-    pfProbe.value = failPfProbe((e as Error).message)
+    pfEditProbe.value = failPfProbe((e as Error).message)
   } finally {
     pfProbing.value = false
   }
@@ -266,15 +283,15 @@ async function probeEditing() {
 // 行内探针 / 新建后的「保存并测试」：探的是库里已存的值（body 全不传 = 全保持）。
 // 后端同一条配置同时只让测一个，撞上了会直接回失败文案，这里只管把它显示出来。
 async function probeRow(p: LLMProfilePublic) {
-  if (pfProbing.value) return
-  pfProbing.value = true
-  pfProbe.value = null
+  if (pfBusy.value) return
+  pfProbingId.value = p.id
+  pfRowProbe.value = null
   try {
-    pfProbe.value = await api.probeLLMProfile(p.id, {})
+    pfRowProbe.value = { id: p.id, res: await api.probeLLMProfile(p.id, {}) }
   } catch (e) {
-    pfProbe.value = failPfProbe((e as Error).message, p)
+    pfRowProbe.value = { id: p.id, res: failPfProbe((e as Error).message, p) }
   } finally {
-    pfProbing.value = false
+    pfProbingId.value = null
   }
 }
 
@@ -301,18 +318,14 @@ function failPfProbe(msg: string, row?: LLMProfilePublic): ProbeResult {
   }
 }
 
-const pfProbeCls = computed(() => {
-  const p = pfProbe.value
-  if (!p) return ''
+// 探针框的档位：限流其实是通的，渲染成黄铜别渲染成失败。
+function probeCls(p: ProbeResult) {
   if (p.stage === 'limited') return 'warn'
   return p.ok ? 'good' : 'bad'
-})
-
-const pfProbeLabel = computed(() => {
-  const p = pfProbe.value
-  if (!p) return ''
+}
+function probeLabel(p: ProbeResult) {
   return STAGE_TEXT[p.stage] || (p.ok ? `通（${p.stage}）` : `不通（${p.stage}）`)
-})
+}
 
 // 配置自己的密钥字段就是这条配置的最终值（继承只有 配置→角色 一层），不能再说「跟随系统」
 // ——那是自指：留空的最终语义是交给 claude 自己已有的配置（与「清除」后的警告同一口径）。
@@ -333,25 +346,50 @@ function clearPf(which: 'token' | 'key') {
 async function setDefaultPf(p: LLMProfilePublic) {
   try {
     await api.setDefaultLLMProfile(p.id)
-    toast.value = `系统默认已切换为：${p.name}`
+    showToast(`系统默认已切换为：${p.name}`)
     await loadProfiles()
   } catch (e) {
-    bad.value = true
-    toast.value = `切换默认失败：${(e as Error).message}`
+    showToast(`切换默认失败：${(e as Error).message}`, true)
   }
 }
 
+// 删除走行内两步确认，不再弹原生 confirm：第一下只进入待确认态（按钮变红），
+// 3 秒内不再点就还原；Esc 也能还原。真正的删除只在第二下发生。
+const armPf = ref(0)      // 待确认删除的配置 id，0 = 无
+const armRole = ref('')   // 待确认删除的角色名，'' = 无
+let armTimer = 0
+function armDel(kind: 'pf' | 'role', key: number | string) {
+  clearTimeout(armTimer)
+  armTimer = window.setTimeout(disarm, 3000)
+  if (kind === 'pf') {
+    armPf.value = key as number
+    armRole.value = ''
+  } else {
+    armRole.value = key as string
+    armPf.value = 0
+  }
+}
+function disarm() {
+  clearTimeout(armTimer)
+  armTimer = 0
+  armPf.value = 0
+  armRole.value = ''
+}
+
 async function delProfile(p: LLMProfilePublic) {
-  if (!confirm(`删除大模型配置 ${p.name}？（引用它的角色会自动改回跟随默认）`)) return
+  if (armPf.value !== p.id) {
+    armDel('pf', p.id)
+    return
+  }
+  disarm()
   try {
     await api.deleteLLMProfile(p.id)
+    if (pfRowProbe.value?.id === p.id) pfRowProbe.value = null  // 挂在这行下面的测试结果别再替它说话
     if (pfEditId.value === p.id) closePf()      // 正在编辑的那条被删了，表单别再留着
-    else pfProbe.value = null                   // 卡片下面挂着的测试结果也别再替它说话
     // 后端把引用它的角色挪回了 0，角色列表不重读的话「配置=」列还会挂着旧名字
     await Promise.all([loadProfiles(), load()])
   } catch (e) {
-    bad.value = true
-    toast.value = `删除失败：${(e as Error).message}`
+    showToast(`删除失败：${(e as Error).message}`, true)
   }
 }
 
@@ -368,6 +406,9 @@ function profileName(r: Role): string {
   return p ? p.name : '已删（跟随默认）'
 }
 
+// 身份色相：按名字哈希取 0~7，头像与角色卡挂 .hue-N 后统一吃 --id。
+const hueOf = (name: string) => [...name].reduce((h, c) => (h * 31 + c.charCodeAt(0)) >>> 0, 0) % 8
+
 function startEdit(form: Form) {
   editing.value = form
   tokenCleared.value = false
@@ -375,10 +416,10 @@ function startEdit(form: Form) {
   probe.value = null
   toolsText.value = form.allowed_tools.join(', ')
   pluginText.value = form.plugin_dirs.join(', ')
+  focusIntoDrawer()
 }
 
 function open(r: Role) {
-  bad.value = false
   isNew.value = false
   startEdit({
     ...r, allowed_tools: [...r.allowed_tools], plugin_dirs: [...r.plugin_dirs],
@@ -387,9 +428,29 @@ function open(r: Role) {
 }
 
 function create() {
-  bad.value = false
   isNew.value = true
   startEdit(blank())
+}
+
+// 抽屉是 overlay：打开时把焦点挪进第一个可用的输入框（好直接打字），
+// 关闭时把焦点还给触发按钮，键盘用户不会「丢位置」。
+let lastFocus: HTMLElement | null = null
+function focusIntoDrawer() {
+  lastFocus = document.activeElement instanceof HTMLElement ? document.activeElement : null
+  nextTick(() => {
+    const el = document.querySelector<HTMLElement>(
+      '.drawer input:not(:disabled), .drawer select, .drawer textarea')
+    el?.focus()
+  })
+}
+function giveFocusBack() {
+  lastFocus?.focus()
+  lastFocus = null
+}
+
+function closeEditor() {
+  editing.value = null
+  giveFocusBack()
 }
 
 function secretHint(set: boolean, hint: string) {
@@ -447,15 +508,13 @@ async function save() {
   if (!r || baseUrlBad.value) return
   const name = r.name.trim()
   saving.value = true
-  bad.value = false
   try {
     const res = await api.saveRole(name, formBody())
-    toast.value = `已存进本地库：${res.name || name}`
-    editing.value = null
+    showToast(`已存进本地库：${res.name || name}`)
+    closeEditor()
     await load()
   } catch (e) {
-    bad.value = true
-    toast.value = `保存失败：${(e as Error).message}`
+    showToast(`保存失败：${(e as Error).message}`, true)
   } finally {
     saving.value = false
   }
@@ -481,7 +540,6 @@ async function runProbe() {
   if (!editing.value || probing.value) return
   probing.value = true
   probe.value = null
-  bad.value = false
   try {
     probe.value = await api.probeRole({
       ...formBody(), name: editing.value.name.trim(),
@@ -493,19 +551,6 @@ async function runProbe() {
   }
 }
 
-const probeCls = computed(() => {
-  const p = probe.value
-  if (!p) return ''
-  if (p.stage === 'limited') return 'warn'   // 限流其实是通的，别渲染成失败
-  return p.ok ? 'good' : 'bad'
-})
-
-const probeLabel = computed(() => {
-  const p = probe.value
-  if (!p) return ''
-  return STAGE_TEXT[p.stage] || (p.ok ? `通（${p.stage}）` : `不通（${p.stage}）`)
-})
-
 // 后端给的是 UTC ISO，直接截字符串会在东八区少显示 8 小时。
 function fmtTime(iso: string) {
   const d = new Date(iso)
@@ -513,14 +558,17 @@ function fmtTime(iso: string) {
 }
 
 async function del(r: Role) {
-  if (!confirm(`删除角色 ${r.name}？（只删本地库里的这一行，历史消息保留）`)) return
+  if (armRole.value !== r.name) {
+    armDel('role', r.name)
+    return
+  }
+  disarm()
   try {
     await api.deleteRole(r.name)
-    if (editing.value?.name === r.name) editing.value = null
+    if (editing.value?.name === r.name) closeEditor()
     await load()
   } catch (e) {
-    bad.value = true
-    toast.value = `删除失败：${(e as Error).message}`
+    showToast(`删除失败：${(e as Error).message}`, true)
   }
 }
 
@@ -540,42 +588,71 @@ function gwChip(r: Role) {
   return parts.join(' · ')
 }
 
+const hasGateway = (r: Role) => !!(r.base_url || r.auth_token_set || r.api_key_set)
+
+// Esc 的出口按层级退：先关抽屉，都没开时才撤删除待确认态。
+function onKeydown(e: KeyboardEvent) {
+  if (e.key !== 'Escape') return
+  if (editing.value) {
+    closeEditor()
+    return
+  }
+  if (pfOpen.value) {
+    closePf()
+    return
+  }
+  disarm()
+}
+
 onMounted(() => {
   load()
   loadProfiles()
-  setTimeout(() => (toast.value = ''), 4000)
+  window.addEventListener('keydown', onKeydown)
+})
+
+onBeforeUnmount(() => {
+  window.removeEventListener('keydown', onKeydown)
+  clearTimeout(toastTimer)
+  clearTimeout(armTimer)
 })
 </script>
 
 <template>
   <div class="body">
     <div class="pane">
-      <p class="hint">
-        一个角色 = 系统提示词 + 模型/权限/工具 + 它自己的上游网关，全部存在本地库里（不再是
-        <code>roles/*.yaml</code>，yaml 只剩首次建库的种子和导出格式）。
-        保存后调度器下一次扫描即生效，不用重启。<code>wake_on=*</code> 的角色是组长，任何发言都会叫他。
-      </p>
-      <div class="card syscard">
+      <!-- 粘性页头：这页是什么一句话说清，新建入口钉在右上角，列表再长也够得着 -->
+      <header class="page-head">
+        <div style="min-width: 0">
+          <div class="ph-title">角色包</div>
+          <p class="note" style="margin: 2px 0 0">一个角色 = 系统提示词 + 模型/权限/工具 + 可选的独立上游网关，
+            全部存本地库；保存后调度器下一次扫描即生效，不用重启。</p>
+        </div>
+        <span class="spacer" />
+        <button class="btn" @click="create">新建角色</button>
+      </header>
+
+      <section class="card syscard">
         <h4>大模型配置
           <span class="spacer" />
-          <button class="btn sec" @click="pfOpen ? closePf() : openPfNew()">
-            {{ pfOpen ? '收起' : '新建配置' }}</button>
+          <button class="btn sec mini" @click="openPfNew">新建配置</button>
         </h4>
-        <p class="note">系统里可以有多条命名配置，角色在下拉里选一条；「默认」那条是角色没选
-          （或选的已删除）时的兜底。角色自己填了的字段仍然优先生效——选择与直配并存。</p>
+        <p class="note">可建多条命名配置给角色选；「默认」那条兜底没选配置（或所选已删除）的角色。
+          角色自己填了的字段仍逐字段覆盖所选配置——选择与直配并存。</p>
         <div v-for="p in profiles" :key="p.id" class="pfrow">
           <div class="row">
-            <b>{{ p.name }}</b>
-            <span v-if="p.is_default" class="chip">默认</span>
+            <b class="ellip" :title="p.name">{{ p.name }}</b>
+            <span v-if="p.is_default" class="chip gold">默认</span>
             <span class="spacer" />
+            <span v-if="armPf === p.id" class="warn">引用它的角色会自动改回跟随默认</span>
             <button v-if="!p.is_default" class="btn sec mini" @click="setDefaultPf(p)">设为默认</button>
             <button class="btn sec mini" @click="editProfile(p)">编辑</button>
-            <button class="btn sec mini" :disabled="pfProbing" @click="probeRow(p)">
-              {{ pfProbing ? '测试中…' : '测试' }}</button>
-            <button class="btn danger mini" @click="delProfile(p)">删除</button>
+            <button class="btn sec mini" :disabled="pfBusy" @click="probeRow(p)">
+              {{ pfProbingId === p.id ? '测试中…' : '测试' }}</button>
+            <button class="btn danger mini" :class="{ arm: armPf === p.id }" @click="delProfile(p)">
+              {{ armPf === p.id ? '确认删除？' : '删除' }}</button>
           </div>
           <div class="row">
-            <span class="chip">{{ p.model || '未配模型' }}</span>
+            <span class="chip mono">{{ p.model || '未配模型' }}</span>
             <span class="chip">{{ p.effort || '未配强度' }}</span>
             <span class="chip" :class="{ gw: pfHasGateway(p) }">
               {{ pfHasGateway(p) ? '已配网关' : '未配网关' }}</span>
@@ -583,254 +660,301 @@ onMounted(() => {
             <span v-if="p.api_key_set" class="chip dim">x-api-key ····{{ p.api_key_hint }}</span>
             <span v-if="p.updated" class="chip dim">更新于 {{ fmtTime(p.updated) }}</span>
           </div>
-          <div v-if="p.base_url" class="note" style="margin:0">{{ p.base_url }}</div>
+          <div v-if="p.base_url" class="note break-all" style="margin: 2px 0 0">{{ p.base_url }}</div>
+          <!-- 行内测试结果跟着行走：表单开着关着都不影响它；「保存并测试」落库后结果也挂在这行 -->
+          <div v-if="pfRowProbe && pfRowProbe.id === p.id" class="pfprobe">
+            <span class="note">
+              {{ fmtTime(pfRowProbe.res.checked_at) }} · {{ pfRowProbe.res.probed.base_url || '未配网关' }}</span>
+            <div class="probe" :class="probeCls(pfRowProbe.res)">
+              <div class="prow"><b>{{ probeLabel(pfRowProbe.res) }}</b><span class="pr">{{ pfRowProbe.res.latency_ms }} ms</span></div>
+              <div class="pdet">{{ pfRowProbe.res.detail }}</div>
+              <div class="pmeta">stage={{ pfRowProbe.res.stage }}<template v-if="pfRowProbe.res.status !== null">
+                · HTTP {{ pfRowProbe.res.status }}</template> · 模型 {{ pfRowProbe.res.probed.model || '—' }}
+                · 密钥 {{ pfRowProbe.res.probed.has_auth ? '已带上' : '未带' }}</div>
+            </div>
+          </div>
         </div>
-        <p v-if="!profiles.length" class="note">还没有任何配置：新建一条给角色选；不建也行，
+        <p v-if="!profiles.length" class="note">还没有任何配置：点右上角「新建配置」建一条给角色选；不建也行，
           角色留空网关字段就直接用 <code>claude</code> 自己已有的配置。</p>
-        <template v-if="pfOpen">
-          <h4>{{ pfEditId ? `编辑配置：${pfStored?.name || ''}` : '新建配置' }}</h4>
-          <div class="two">
-            <div class="field">
-              <label>名字（{{ pfEditId ? '可改名，全库唯一' : '必填，全库唯一' }}）</label>
-              <input v-model="pfForm.name" @input="pfDirty.name = true" placeholder="如 主力网关 / 备用渠道" />
-            </div>
-            <div class="field">
-              <label>模型（可留空）</label>
-              <input v-model="pfForm.model" list="model-presets" @input="pfDirty.model = true"
-                     placeholder="Fast / claude-sonnet-4-5" />
-            </div>
-          </div>
-          <div class="two">
-            <div class="field">
-              <label>思考强度（可留空）</label>
-              <input v-model="pfForm.effort" list="effort-presets" @input="pfDirty.effort = true"
-                     placeholder="medium" />
-            </div>
-            <div class="field">
-              <label>Base URL（可留空）</label>
-              <input v-model="pfForm.base_url" autocomplete="off" @input="pfDirty.base_url = true"
-                     placeholder="https://gateway:4443" />
-              <p v-if="pfBaseUrlBad" class="warn">要用 http:// 或 https:// 开头，不能有空格，
-                也不要把密钥写进网址（https://密钥@网关 这种一律拒收）。</p>
-            </div>
-          </div>
-          <div class="field">
-            <div class="lb">
-              <label>Auth Token（Bearer）</label>
-              <button v-if="pfStored?.auth_token_set || pfCleared.token" class="btn sec mini"
-                      @click="clearPf('token')">{{ pfCleared.token ? '撤销清除' : '清除' }}</button>
-            </div>
-            <input type="password" v-model="pfForm.auth_token" autocomplete="new-password"
-                   @input="pfCleared.token = false"
-                   :placeholder="pfSecretHint(!!pfStored?.auth_token_set, pfStored?.auth_token_hint || '')" />
-            <p v-if="pfCleared.token" class="warn">保存后这条配置不再自带 Bearer，
-              跟随它的角色改用 claude 已有的配置。</p>
-          </div>
-          <div class="field">
-            <div class="lb">
-              <label>API Key（x-api-key）</label>
-              <button v-if="pfStored?.api_key_set || pfCleared.key" class="btn sec mini"
-                      @click="clearPf('key')">{{ pfCleared.key ? '撤销清除' : '清除' }}</button>
-            </div>
-            <input type="password" v-model="pfForm.api_key" autocomplete="new-password"
-                   @input="pfCleared.key = false"
-                   :placeholder="pfSecretHint(!!pfStored?.api_key_set, pfStored?.api_key_hint || '')" />
-            <p v-if="pfCleared.key" class="warn">保存后这条配置不再自带 x-api-key，
-              跟随它的角色改用 claude 已有的配置。</p>
-          </div>
-          <div class="tools">
-            <button class="btn" :disabled="pfSaving || !pfForm.name.trim() || pfBaseUrlBad" @click="saveProfile">
-              {{ pfSaving ? '保存中…' : (pfEditId ? '保存' : '保存并测试') }}</button>
-            <button v-if="pfEditId" class="btn sec" :disabled="pfProbing || pfBaseUrlBad" @click="probeEditing">
-              {{ pfProbing ? '测试中…' : '测试连通性' }}</button>
-          </div>
-        </template>
-        <!-- 探针结果放在表单外：行内「测试」表单没开也要看得到；「保存并测试」先落库再探，
-             表单已经收起，结果不能跟着一起消失 -->
-        <div v-if="pfProbe" class="pfprobe">
-          <span class="note">
-            {{ fmtTime(pfProbe.checked_at) }} · {{ pfProbe.probed.base_url || '未配网关' }}</span>
-          <div class="probe" :class="pfProbeCls">
-            <div class="prow"><b>{{ pfProbeLabel }}</b><span class="pr">{{ pfProbe.latency_ms }} ms</span></div>
-            <div class="pdet">{{ pfProbe.detail }}</div>
-            <div class="pmeta">stage={{ pfProbe.stage }}<template v-if="pfProbe.status !== null">
-              · HTTP {{ pfProbe.status }}</template> · 模型 {{ pfProbe.probed.model || '—' }}
-              · 密钥 {{ pfProbe.probed.has_auth ? '已带上' : '未带' }}</div>
-          </div>
-        </div>
-        <!-- 预设下拉放配置卡片里（它永远在 DOM）：放角色编辑抽屉内的话，抽屉一关，
+        <!-- 预设下拉放配置卡片里（它永远在 DOM）：放编辑抽屉内的话，抽屉一关，
              配置表单的 model/effort 输入就丢了 datalist -->
         <datalist id="model-presets"><option v-for="m in MODEL_PRESETS" :key="m" :value="m" /></datalist>
         <datalist id="effort-presets"><option v-for="m in EFFORT_PRESETS" :key="m" :value="m" /></datalist>
+      </section>
+
+      <div v-if="!roles.length" class="empty">
+        还没有角色：点右上角的「新建角色」创建第一个 AI 员工。
       </div>
-      <div class="grid">
-        <div v-for="r in roles" :key="r.name" class="card">
+      <div v-else class="grid">
+        <article v-for="r in roles" :key="r.name" class="card" :class="'hue-' + hueOf(r.name)">
           <h4>
-            {{ r.name }}
-            <span v-if="r.wake_on === '*'" class="chip">组长</span>
-            <span v-if="!r.auto_start" class="chip">手动</span>
-            <span v-if="isOn(r.memory)" class="chip">长期记忆</span>
+            <span class="avatar">{{ r.name.slice(0, 1) }}</span>
+            <span class="ellip" :title="r.name">{{ r.name }}</span>
+            <span v-if="r.wake_on === '*'" class="chip gold">组长</span>
             <span class="spacer" />
-            <button class="btn sec" @click="open(r)">编辑</button>
-            <button class="btn danger" @click="del(r)">删除</button>
+            <button class="btn sec mini" @click="open(r)">编辑</button>
+            <button class="btn danger mini" :class="{ arm: armRole === r.name }" @click="del(r)">
+              {{ armRole === r.name ? '确认删除？' : '删除' }}</button>
           </h4>
-          <div class="row"><span class="chip">{{ r.model || '跟随配置' }}</span><span class="chip">{{ r.effort || '跟随配置' }}</span>
-            <span class="chip dim">配置={{ profileName(r) }}</span>
-            <span class="chip">{{ r.permission_mode }}</span>
-            <span class="chip">{{ r.allowed_tools.length }} 工具</span>
-            <span class="chip" :class="{ gw: !!r.base_url || !!r.auth_token_set || !!r.api_key_set }">
-              {{ gwChip(r) }}</span></div>
-          <div v-if="r.goal" class="goal">{{ r.goal }}</div>
-          <div class="text" style="margin-top:8px;color:var(--mut);font-size:12.5px;white-space:pre-wrap">{{
-            r.prompt.slice(0, 220) }}{{ r.prompt.length > 220 ? '…' : '' }}</div>
-        </div>
+          <p v-if="armRole === r.name" class="warn">只删本地库里的这一行，历史消息保留；再点一次「确认删除？」生效。</p>
+          <div class="row">
+            <span class="chip mono" :title="r.model || undefined">{{ r.model || '跟随配置' }}</span>
+            <span class="chip">配置={{ profileName(r) }}</span>
+            <span class="chip" :class="{ gw: hasGateway(r) }" :title="gwChip(r)">{{ gwChip(r) }}</span>
+          </div>
+          <div class="row">
+            <span class="chip dim">{{ r.effort || '强度跟随配置' }}</span>
+            <span class="chip dim">{{ r.permission_mode }}</span>
+            <span class="chip dim">{{ r.allowed_tools.length }} 工具</span>
+            <span v-if="!r.auto_start" class="chip dim">手动上岗</span>
+            <span v-if="isOn(r.memory)" class="chip dim">长期记忆</span>
+          </div>
+          <div v-if="r.goal" class="goal ellip" :title="r.goal">{{ r.goal }}</div>
+          <div class="text clamp-2" :title="r.prompt">{{ r.prompt.slice(0, 220) }}{{ r.prompt.length > 220 ? '…' : '' }}</div>
+        </article>
       </div>
-      <div class="tools"><button class="btn" @click="create">新建角色</button></div>
     </div>
 
-    <aside v-if="editing" class="side panel">
-      <h3>{{ isNew ? '新建角色' : `编辑 ${editing.name}` }}</h3>
-      <div class="field">
-        <label>名字（存进本地库，是主键）</label>
-        <input v-model="editing.name" :disabled="!isNew" placeholder="如 dev / writer / ops" />
+    <!-- 配置编辑抽屉：遮罩 + 右侧滑入，窄屏也不被 media query 吞掉（overlay 不占布局） -->
+    <div v-if="pfOpen" class="mask" @click="closePf" />
+    <aside v-if="pfOpen" class="drawer" role="dialog" aria-labelledby="pf-drawer-title">
+      <div class="drawer-head">
+        <div id="pf-drawer-title" class="drawer-title ellip">
+          {{ pfEditId ? `编辑配置：${pfStored?.name || ''}` : '新建配置' }}</div>
+        <button class="btn sec mini" @click="closePf">关闭</button>
       </div>
-      <div class="field">
-        <label>大模型配置</label>
-        <select v-model.number="editing.llm_profile_id">
-          <option :value="0">跟随系统默认{{ defaultProfile ? `（当前 ${defaultProfile.name}）` : '' }}</option>
-          <option v-for="p in profiles" :key="p.id" :value="p.id">
-            {{ p.name }}{{ p.is_default ? '（默认）' : '' }}</option>
-        </select>
-        <p class="note">选一条配置当底子；下面自己填了的模型 / 网关字段仍然优先生效（逐字段覆盖）。</p>
-      </div>
-      <div class="two">
+      <div class="drawer-body">
+        <h3>基本信息</h3>
+        <div class="two">
+          <div class="field">
+            <label>名字（{{ pfEditId ? '可改名，全库唯一' : '必填，全库唯一' }}）</label>
+            <input v-model="pfForm.name" @input="pfDirty.name = true" placeholder="如 主力网关 / 备用渠道" />
+          </div>
+          <div class="field">
+            <label>模型（可留空）</label>
+            <input v-model="pfForm.model" list="model-presets" @input="pfDirty.model = true"
+                   placeholder="Fast / claude-sonnet-4-5" />
+          </div>
+        </div>
+        <div class="two">
+          <div class="field">
+            <label>思考强度（可留空）</label>
+            <input v-model="pfForm.effort" list="effort-presets" @input="pfDirty.effort = true"
+                   placeholder="medium" />
+          </div>
+          <div class="field">
+            <label>Base URL（可留空）</label>
+            <input v-model="pfForm.base_url" autocomplete="off" @input="pfDirty.base_url = true"
+                   placeholder="https://gateway:4443" />
+            <p v-if="pfBaseUrlBad" class="warn">要用 http:// 或 https:// 开头，不能有空格，
+              也不要把密钥写进网址（https://密钥@网关 这种一律拒收）。</p>
+          </div>
+        </div>
+        <h3>上游密钥</h3>
         <div class="field">
-          <label>模型（可自填网关侧的名字）</label>
-          <input v-model="editing.model" list="model-presets"
-                 :placeholder="editingProfile?.model ? `留空跟随所选配置（当前 ${editingProfile.model}）` : '留空跟随所选配置'" />
+          <div class="lb">
+            <label>Auth Token（Bearer）</label>
+            <button v-if="pfStored?.auth_token_set || pfCleared.token" class="btn sec mini"
+                    @click="clearPf('token')">{{ pfCleared.token ? '撤销清除' : '清除' }}</button>
+          </div>
+          <input type="password" v-model="pfForm.auth_token" autocomplete="new-password"
+                 @input="pfCleared.token = false"
+                 :placeholder="pfSecretHint(!!pfStored?.auth_token_set, pfStored?.auth_token_hint || '')" />
+          <p v-if="pfCleared.token" class="warn">保存后这条配置不再自带 Bearer，
+            跟随它的角色改用 claude 已有的配置。</p>
         </div>
         <div class="field">
-          <label>思考强度（可自定义）</label>
-          <input v-model="editing.effort" list="effort-presets"
-                 :placeholder="editingProfile?.effort ? `留空跟随所选配置（当前 ${editingProfile.effort}）` : '留空跟随所选配置'" />
+          <div class="lb">
+            <label>API Key（x-api-key）</label>
+            <button v-if="pfStored?.api_key_set || pfCleared.key" class="btn sec mini"
+                    @click="clearPf('key')">{{ pfCleared.key ? '撤销清除' : '清除' }}</button>
+          </div>
+          <input type="password" v-model="pfForm.api_key" autocomplete="new-password"
+                 @input="pfCleared.key = false"
+                 :placeholder="pfSecretHint(!!pfStored?.api_key_set, pfStored?.api_key_hint || '')" />
+          <p v-if="pfCleared.key" class="warn">保存后这条配置不再自带 x-api-key，
+            跟随它的角色改用 claude 已有的配置。</p>
+        </div>
+        <h3>连通性测试</h3>
+        <div class="tools">
+          <button v-if="pfEditId" class="btn sec" :disabled="pfBusy || pfBaseUrlBad" @click="probeEditing">
+            {{ pfProbing ? '测试中…' : '测试连通性' }}</button>
+          <span v-if="!pfEditId" class="note" style="margin: 0">先保存再测：新建走「保存并测试」，按落库后的值探。</span>
+        </div>
+        <div v-if="pfEditProbe" class="pfprobe">
+          <span class="note">
+            {{ fmtTime(pfEditProbe.checked_at) }} · {{ pfEditProbe.probed.base_url || '未配网关' }}</span>
+          <div class="probe" :class="probeCls(pfEditProbe)">
+            <div class="prow"><b>{{ probeLabel(pfEditProbe) }}</b><span class="pr">{{ pfEditProbe.latency_ms }} ms</span></div>
+            <div class="pdet">{{ pfEditProbe.detail }}</div>
+            <div class="pmeta">stage={{ pfEditProbe.stage }}<template v-if="pfEditProbe.status !== null">
+              · HTTP {{ pfEditProbe.status }}</template> · 模型 {{ pfEditProbe.probed.model || '—' }}
+              · 密钥 {{ pfEditProbe.probed.has_auth ? '已带上' : '未带' }}</div>
+          </div>
         </div>
       </div>
-      <div class="two">
+      <div class="drawer-foot">
+        <span class="spacer" />
+        <button class="btn sec" @click="closePf">取消</button>
+        <button class="btn" :disabled="pfSaving || !pfForm.name.trim() || pfBaseUrlBad" @click="saveProfile">
+          {{ pfSaving ? '保存中…' : (pfEditId ? '保存' : '保存并测试') }}</button>
+      </div>
+    </aside>
+
+    <!-- 角色编辑抽屉：表单分组节卡化，保存/取消 sticky 在底部永远可见 -->
+    <div v-if="editing" class="mask" @click="closeEditor" />
+    <aside v-if="editing" class="drawer" role="dialog" aria-labelledby="role-drawer-title">
+      <div class="drawer-head">
+        <div id="role-drawer-title" class="drawer-title ellip">{{ isNew ? '新建角色' : `编辑 ${editing.name}` }}</div>
+        <button class="btn sec mini" @click="closeEditor">关闭</button>
+      </div>
+      <div class="drawer-body">
+        <h3>基本身份</h3>
         <div class="field">
-          <label>唤醒条件</label>
-          <select v-model="editing.wake_on">
-            <option value="@me">被 @ 才醒</option>
-            <option value="*">所有消息都看（组长）</option>
-            <option value="off">不自动醒</option>
+          <label>名字（存进本地库，是主键）</label>
+          <input v-model="editing.name" :disabled="!isNew" placeholder="如 dev / writer / ops" />
+        </div>
+        <div class="field">
+          <label>大模型配置</label>
+          <select v-model.number="editing.llm_profile_id">
+            <option :value="0">跟随系统默认{{ defaultProfile ? `（当前 ${defaultProfile.name}）` : '' }}</option>
+            <option v-for="p in profiles" :key="p.id" :value="p.id">
+              {{ p.name }}{{ p.is_default ? '（默认）' : '' }}</option>
           </select>
+          <p class="note">选一条配置当底子；下面自己填了的模型 / 网关字段仍然优先生效（逐字段覆盖）。</p>
+        </div>
+        <div class="two">
+          <div class="field">
+            <label>模型（可自填网关侧的名字）</label>
+            <input v-model="editing.model" list="model-presets"
+                   :placeholder="editingProfile?.model ? `留空跟随所选配置（当前 ${editingProfile.model}）` : '留空跟随所选配置'" />
+          </div>
+          <div class="field">
+            <label>思考强度（可自定义）</label>
+            <input v-model="editing.effort" list="effort-presets"
+                   :placeholder="editingProfile?.effort ? `留空跟随所选配置（当前 ${editingProfile.effort}）` : '留空跟随所选配置'" />
+          </div>
+        </div>
+
+        <h3>行为</h3>
+        <div class="two">
+          <div class="field">
+            <label>唤醒条件</label>
+            <select v-model="editing.wake_on">
+              <option value="@me">被 @ 才醒</option>
+              <option value="*">所有消息都看（组长）</option>
+              <option value="off">不自动醒</option>
+            </select>
+          </div>
+          <div class="field">
+            <label>权限模式</label>
+            <select v-model="editing.permission_mode">
+              <option v-for="m in ['acceptEdits', 'auto', 'manual', 'bypassPermissions']" :key="m">{{ m }}</option>
+            </select>
+          </div>
+        </div>
+        <div class="two">
+          <div class="field">
+            <label>单轮最大工具轮数（0=不限）</label>
+            <input type="number" min="0" v-model.number="editing.max_turns" />
+          </div>
+          <div class="field">
+            <label class="ck"><input type="checkbox" v-model="memoryOn" /> 启用长期记忆</label>
+          </div>
         </div>
         <div class="field">
-          <label>权限模式</label>
-          <select v-model="editing.permission_mode">
-            <option v-for="m in ['acceptEdits', 'auto', 'manual', 'bypassPermissions']" :key="m">{{ m }}</option>
-          </select>
-        </div>
-      </div>
-      <div class="two">
-        <div class="field">
-          <label>单轮最大工具轮数（0=不限）</label>
-          <input type="number" min="0" v-model.number="editing.max_turns" />
+          <label>允许的工具（逗号分隔）</label>
+          <input v-model="toolsText" @change="editing && editTools(editing)"
+                 placeholder="Read, Write, Edit, Bash" />
         </div>
         <div class="field">
-          <label class="ck"><input type="checkbox" v-model="memoryOn" /> 启用长期记忆</label>
+          <label>插件目录（逗号分隔，相对仓库根，可留空）</label>
+          <input v-model="pluginText" @change="editing && editPlugins(editing)" placeholder="plugins/dev" />
+        </div>
+        <div class="field">
+          <label>MCP 配置文件（相对仓库根，可留空）</label>
+          <input v-model="editing.mcp_config" placeholder="mcp/whatever.json" />
+        </div>
+        <div class="field">
+          <label class="ck"><input type="checkbox" v-model="editing.auto_start" /> 随调度器自动上岗</label>
+        </div>
+
+        <h3>上游网关</h3>
+        <p class="note">填了就只影响这一个角色，逐字段覆盖所选的大模型配置；留空则跟随所选配置
+          （没选时用「大模型配置」卡片里的默认那条；配置也没配时用 <code>claude</code> 自己已有的配置）。</p>
+        <div class="field">
+          <label>Base URL<span v-if="!editing.base_url.trim()" class="dim">（未配置）</span></label>
+          <input v-model="editing.base_url" placeholder="https://gateway:4443" autocomplete="off" />
+          <p v-if="baseUrlBad" class="warn">要用 http:// 或 https:// 开头，不能有空格，
+            也不要把密钥写进网址（https://密钥@网关 这种一律拒收）。</p>
+        </div>
+        <div class="field">
+          <div class="lb">
+            <label>Auth Token（Bearer）</label>
+            <button v-if="editing.auth_token_set || tokenCleared" class="btn sec mini"
+                    @click="clearSecret('token')">{{ tokenCleared ? '撤销清除' : '清除' }}</button>
+          </div>
+          <input type="password" v-model="editing.auth_token" autocomplete="new-password"
+                 @input="tokenCleared = false"
+                 :placeholder="secretHint(editing.auth_token_set, editing.auth_token_hint)" />
+          <p v-if="tokenCleared" class="warn">保存后这个角色不再自带 Bearer，改用所选的大模型配置
+            （配置也没配时用 claude 已有的配置）。</p>
+        </div>
+        <div class="field">
+          <div class="lb">
+            <label>API Key（x-api-key）</label>
+            <button v-if="editing.api_key_set || keyCleared" class="btn sec mini"
+                    @click="clearSecret('key')">{{ keyCleared ? '撤销清除' : '清除' }}</button>
+          </div>
+          <input type="password" v-model="editing.api_key" autocomplete="new-password"
+                 @input="keyCleared = false"
+                 :placeholder="secretHint(editing.api_key_set, editing.api_key_hint)" />
+          <p v-if="keyCleared" class="warn">保存后这个角色不再自带 x-api-key，改用所选的大模型配置
+            （配置也没配时用 claude 已有的配置）。</p>
+        </div>
+        <div v-if="!hasOwnKey" class="note">
+          <template v-if="editingHasGateway">这个角色没填自己的密钥：测试与运行都会用所选配置的网关与密钥。</template>
+          <template v-else>这个角色和它选的大模型配置都没配网关密钥，测不了：填一把密钥再试。</template>
+        </div>
+
+        <h3>连通性测试</h3>
+        <div class="tools">
+          <button class="btn sec" :disabled="probing || baseUrlBad" @click="runProbe"
+                  :title="baseUrlBad ? '先把 Base URL 改成 http(s):// 开头' : ''">
+            {{ probing ? '测试中…' : '测试连通性' }}
+          </button>
+          <span v-if="probe" class="note" style="margin: 0">
+            {{ fmtTime(probe.checked_at) }} · {{ probe.probed.base_url || '未配网关' }}</span>
+        </div>
+        <div v-if="probe" class="probe" :class="probeCls(probe)">
+          <div class="prow"><b>{{ probeLabel(probe) }}</b><span class="pr">{{ probe.latency_ms }} ms</span></div>
+          <div class="pdet">{{ probe.detail }}</div>
+          <div class="pmeta">stage={{ probe.stage }}<template v-if="probe.status !== null">
+            · HTTP {{ probe.status }}</template> · 模型 {{ probe.probed.model || '—' }}
+            · 密钥 {{ probe.probed.has_auth ? '已带上' : '未带' }}</div>
+        </div>
+
+        <h3>人设</h3>
+        <div class="field">
+          <label>目标（一句话说明这个角色为了什么存在）</label>
+          <input v-model="editing.goal" placeholder="把后端接口按契约实现并通过自检" />
+        </div>
+        <div class="field">
+          <label>背景故事（它出身/习惯/风格，喂给模型的补充人设）</label>
+          <textarea v-model="editing.backstory" rows="4"
+                    placeholder="干了多年后端，习惯先看数据模型再写接口，讨厌没有测试的改动" />
+        </div>
+        <div class="field">
+          <label>系统提示词（岗位职责）</label>
+          <textarea v-model="editing.prompt" rows="12"
+                    placeholder="你是谁、负责什么、交付标准、什么时候该 @ 谁" />
         </div>
       </div>
-      <div class="field">
-        <label>允许的工具（逗号分隔）</label>
-        <input v-model="toolsText" @change="editing && editTools(editing)"
-               placeholder="Read, Write, Edit, Bash" />
-      </div>
-      <div class="field">
-        <label>插件目录（逗号分隔，相对仓库根，可留空）</label>
-        <input v-model="pluginText" @change="editing && editPlugins(editing)" placeholder="plugins/dev" />
-      </div>
-      <div class="field">
-        <label>MCP 配置文件（相对仓库根，可留空）</label>
-        <input v-model="editing.mcp_config" placeholder="mcp/whatever.json" />
-      </div>
-
-      <h3>上游网关</h3>
-      <p class="note">填了就只影响这一个角色，逐字段覆盖所选的大模型配置；留空则跟随所选配置
-        （没选时用「大模型配置」卡片里的默认那条；配置也没配时用 <code>claude</code> 自己已有的配置）。</p>
-      <div class="field">
-        <label>Base URL<span v-if="!editing.base_url.trim()" class="dim">（未配置）</span></label>
-        <input v-model="editing.base_url" placeholder="https://gateway:4443" autocomplete="off" />
-        <p v-if="baseUrlBad" class="warn">要用 http:// 或 https:// 开头，不能有空格，
-          也不要把密钥写进网址（https://密钥@网关 这种一律拒收）。</p>
-      </div>
-      <div class="field">
-        <div class="lb">
-          <label>Auth Token（Bearer）</label>
-          <button v-if="editing.auth_token_set || tokenCleared" class="btn sec mini"
-                  @click="clearSecret('token')">{{ tokenCleared ? '撤销清除' : '清除' }}</button>
-        </div>
-        <input type="password" v-model="editing.auth_token" autocomplete="new-password"
-               @input="tokenCleared = false"
-               :placeholder="secretHint(editing.auth_token_set, editing.auth_token_hint)" />
-        <p v-if="tokenCleared" class="warn">保存后这个角色不再自带 Bearer，改用所选的大模型配置
-          （配置也没配时用 claude 已有的配置）。</p>
-      </div>
-      <div class="field">
-        <div class="lb">
-          <label>API Key（x-api-key）</label>
-          <button v-if="editing.api_key_set || keyCleared" class="btn sec mini"
-                  @click="clearSecret('key')">{{ keyCleared ? '撤销清除' : '清除' }}</button>
-        </div>
-        <input type="password" v-model="editing.api_key" autocomplete="new-password"
-               @input="keyCleared = false"
-               :placeholder="secretHint(editing.api_key_set, editing.api_key_hint)" />
-        <p v-if="keyCleared" class="warn">保存后这个角色不再自带 x-api-key，改用所选的大模型配置
-          （配置也没配时用 claude 已有的配置）。</p>
-      </div>
-      <div v-if="!hasOwnKey" class="note">
-        <template v-if="editingHasGateway">这个角色没填自己的密钥：测试与运行都会用所选配置的网关与密钥。</template>
-        <template v-else>这个角色和它选的大模型配置都没配网关密钥，测不了：填一把密钥再试。</template>
-      </div>
-
-      <h3>连通性测试</h3>
-      <div class="tools">
-        <button class="btn sec" :disabled="probing || baseUrlBad" @click="runProbe"
-                :title="baseUrlBad ? '先把 Base URL 改成 http(s):// 开头' : ''">
-          {{ probing ? '测试中…' : '测试连通性' }}
-        </button>
-        <span v-if="probe" class="note">
-          {{ fmtTime(probe.checked_at) }} · {{ probe.probed.base_url || '未配网关' }}
-        </span>
-      </div>
-      <div v-if="probe" class="probe" :class="probeCls">
-        <div class="prow"><b>{{ probeLabel }}</b><span class="pr">{{ probe.latency_ms }} ms</span></div>
-        <div class="pdet">{{ probe.detail }}</div>
-        <div class="pmeta">stage={{ probe.stage }}<template v-if="probe.status !== null">
-          · HTTP {{ probe.status }}</template> · 模型 {{ probe.probed.model || '—' }}
-          · 密钥 {{ probe.probed.has_auth ? '已带上' : '未带' }}</div>
-      </div>
-
-      <h3>岗位职责</h3>
-      <div class="field">
-        <label>目标（一句话说明这个角色为了什么存在）</label>
-        <input v-model="editing.goal" placeholder="把后端接口按契约实现并通过自检" />
-      </div>
-      <div class="field">
-        <label>背景故事（它出身/习惯/风格，喂给模型的补充人设）</label>
-        <textarea v-model="editing.backstory" rows="4"
-                  placeholder="干了多年后端，习惯先看数据模型再写接口，讨厌没有测试的改动" />
-      </div>
-      <div class="field">
-        <label>系统提示词（岗位职责）</label>
-        <textarea v-model="editing.prompt" rows="12"
-                  placeholder="你是谁、负责什么、交付标准、什么时候该 @ 谁" />
-      </div>
-      <div class="row"><input id="auto" type="checkbox" v-model="editing.auto_start" style="width:auto" />
-        <label for="auto" style="margin:0">随调度器自动上岗</label></div>
-      <div class="tools">
+      <div class="drawer-foot">
+        <span class="spacer" />
+        <button class="btn sec" @click="closeEditor">取消</button>
         <button class="btn" :disabled="saving || !editing.name || !editing.prompt.trim() || baseUrlBad"
                 @click="save">{{ saving ? '保存中…' : '保存' }}</button>
-        <button class="btn sec" @click="editing = null">取消</button>
       </div>
     </aside>
 
@@ -839,33 +963,17 @@ onMounted(() => {
 </template>
 
 <style scoped>
-/* 只写本组件需要的东西，颜色沿用 styles.css 里 pill / msg 已经用过的那几档。 */
-.panel { width: 430px; }
-.syscard { margin-bottom: 12px; }
-.pfrow { border: 1px solid var(--line); border-radius: 9px; padding: 8px 10px; margin-bottom: 6px; }
-.pfrow .row { margin: 2px 0; }
-.pfrow b { font-size: 13px; }
-.pfprobe { margin-top: 6px; }
-.chip.dim { color: #6f7889; background: transparent; }
-.chip.gw { color: #93c5fd; background: #141f33; }
-.goal { margin-top: 8px; font-size: 12.5px; color: var(--fg); }
-.lb { display: flex; align-items: center; gap: 8px; }
-.lb label { flex: 1; }
-.btn.mini { padding: 0 9px; font-size: 11.5px; border-radius: 6px; }
-.ck { display: flex; align-items: center; gap: 7px; margin: 0; font-size: 12.5px; color: var(--fg); }
-.ck input { width: auto; }
-.dim { color: #6f7889; }
-.note { color: var(--mut); font-size: 11.5px; margin: 2px 0 8px; }
-.warn { color: #fcd34d; font-size: 11.5px; margin: 3px 0 0; }
-.probe { border: 1px solid var(--line); border-radius: 9px; padding: 8px 10px; margin: 4px 0 8px; }
-.probe.good { border-color: #1f4a2c; background: #14291c; }
-.probe.good .prow b { color: #86efac; }
-.probe.warn { border-color: #5a4519; background: #2b2210; }
-.probe.warn .prow b { color: #fcd34d; }
-.probe.bad { border-color: #5a1f22; background: #2a1517; }
-.probe.bad .prow b { color: #fca5a5; }
-.prow { display: flex; align-items: baseline; gap: 8px; font-size: 13px; }
-.pr { margin-left: auto; color: var(--mut); font-size: 11.5px; white-space: nowrap; }
-.pdet { font-size: 12.5px; margin-top: 3px; white-space: pre-wrap; word-break: break-word; }
-.pmeta { font-size: 11.5px; color: var(--mut); margin-top: 4px; }
+/* 页面私有样式只补全局类没有的东西，颜色一律走设计 token，不引入私有灰/私有圆角。 */
+.ph-title {
+  font-size: 15px;
+  font-weight: 650;
+  line-height: 1.4;
+  min-width: 0;
+}
+/* 「默认 / 组长」徽标：全站唯一品牌色（黄铜）只留给身份与注意力标识 */
+.chip.gold {
+  color: var(--brand);
+  background: rgba(217, 164, 65, .1);
+  border-color: rgba(217, 164, 65, .3);
+}
 </style>
