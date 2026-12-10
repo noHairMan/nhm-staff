@@ -3,38 +3,46 @@
 24/7 自主工作的「AI 员工」群聊平台。不自研 agent loop——每个员工直接驱动现成的 `claude` CLI；
 员工之间在群聊里交接进展，老板随时插话纠偏。
 
-> **内部代号**：后端 Python 包 `loveless`，前端工程 `oldmony`，源码统一放在 `src/` 下。
+> **内部代号**：后端 Python 包 `loveless`，前端工程 `oldmoney`，源码统一放在 `src/` 下。
 > 仓库对外仍叫 nhm-staff。
 
 ## 结构（前后端分离）
 
 ```
 src/
-  loveless/     后端 Python（FastAPI 只做 JSON API，不含页面）
-    config.py     路径与开关（全部可用 LOVELESS_* 环境变量覆盖）
-    schemas.py    数据定义（pydantic）：角色/消息/轮次等记录 + API 请求体 + API 响应体
-    models.py     表定义（SQLAlchemy ORM）：列、类型、索引，以及 行 ↔ 记录 的转换
-    db.py         连接层：一条共享连接 + 一把可重入锁、会话、建表与轻量迁移
-    bus.py        消息总线仓储：群聊记录 + 每个员工的已读水位（只有 ORM 查询，没有裸 SQL）
-    roles.py      角色包仓储与规则（提示词 + 模型/权限/工具/MCP/插件 + 自己的网关与密钥）
-    settings.py   大模型配置（llm_profiles 表，多条具名、恰一条默认）与「角色留空字段跟随谁」的解析链
-    worker.py     一轮 = 一次 `claude -p --resume <session>` 调用
-    supervisor.py 调度器：谁该醒、接力几层、失败了怎么退避
-    api.py        FastAPI（/api/messages /api/say /api/roles /api/llm-profiles /api/status /api/stream ...）
-    cli.py        命令入口（Click，命令名 `loveless`）
-  oldmony/      前端 Vue 3 + TS + Vite（独立工程，dev 时代理 /api → :8765）
-roles/          角色种子 yaml（leader / dev / tester / writer）：仅首次建库时导入 + export 落点
-work/           员工实际干活的目录（产物在这里，界面右侧能看到）
+  loveless/       后端 Python（FastAPI 只做 JSON API，不含页面），按层分包：
+    config.py       路径与开关（全部可用 LOVELESS_* 环境变量覆盖）
+    core/           基座三层：db（一条共享连接 + 一把可重入锁、会话、建表与轻量迁移）
+                    · errors（域错误）· fastapi（LovelessAPI/LovelessRouter 基座）
+    schemas/        数据定义（pydantic）包：base·role·chat·llm·api·probe·constants
+                    —— 角色/消息/轮次等记录 + API 请求体 + API 响应体
+    models/         表定义（SQLAlchemy ORM）包：role·chat·llm——列、类型、索引，
+                    以及 行 ↔ 记录 的转换
+    services/       仓储与领域规则：room（消息总线+已读水位）· roles（角色包规则）
+                    · profiles（llm_profiles 配置与解析链）· seed（yaml 备份导入/导出）
+                    · memory · probing（连通性探针）· board · broadcast
+                    · masking（密钥脱敏）· protocol
+    runtime/        进程层：env · worker（一轮 = 一次 `claude -p --resume <session>` 调用）
+                    · supervisor（调度器：谁该醒、接力几层、失败了怎么退避）
+    api/            FastAPI 路由 chat·roles·profiles·status 四 router + app.py 组合根
+                    （/api/messages /api/say /api/roles /api/llm-profiles /api/status /api/stream ...）
+    cli.py          命令入口（Click，命令名 `loveless`）
+    selftest.py     回归自检 runner + tests/ 用例树（core/models/services/runtime/api/contract）
+  oldmoney/        前端 Vue 3 + TS + Vite（独立工程，dev 时代理 /api → :8765）
+work/             员工实际干活的目录（产物在这里，界面右侧能看到）
 ```
+
+分层方向：`api → services → core/models`，禁反向；`cli` / `selftest` 是组合根
+与门禁例外层（方向表由 `t_package_layering_rules_hold` 机械咬住）。
 
 数据这条线分三层，谁是什么的事实源要说得清：
 
 | 想知道… | 去读 |
 |---|---|
-| 一个字段叫什么、什么类型、能不能为空、出接口长什么样 | `schemas.py` |
-| 一张表有哪些列、什么索引、老库怎么补 | `models.py`（+ `db.migrate()`） |
-| 一次请求/响应的 JSON 契约 | `api.py` 端点上的 `response_model`，或 `/api/docs` |
-| 前端类型 | `src/oldmony/src/types.ts`（有自检逐字段比对后端模型） |
+| 一个字段叫什么、什么类型、能不能为空、出接口长什么样 | `schemas/` 包 |
+| 一张表有哪些列、什么索引、老库怎么补 | `models/` 包（+ `core/db.migrate()`） |
+| 一次请求/响应的 JSON 契约 | `api/` 各路由的 `response_model`，或 `/api/docs` |
+| 前端类型 | `src/oldmoney/src/types.ts`（有自检逐字段比对后端模型） |
 
 **给角色加一个字段 = 改两处**：`schemas.RoleBase` 加字段、`models.RoleRow` 加列。
 DDL 不再从字段反推，漏改第二处由 `t_role_fields_and_columns_stay_in_sync` 咬住；
@@ -52,15 +60,16 @@ uv run loveless up            # 一条命令起全部：调度器 + API + 前端
 
 打开 http://localhost:5173 （接口文档 http://127.0.0.1:8765/api/docs）。Ctrl+C 一起停。
 
-`up` 需要 `src/oldmony/node_modules` 已安装：`cd src/oldmony && npm install`。
+`up` 需要 `src/oldmoney/node_modules` 已安装：`cd src/oldmoney && npm install`。
 找不到 node 或未装依赖时只会跳过前端，后端照常可用。
+API 端口被占/绑不上时 `up` 与 `dev` 当场报错退出——不会跑出一个没有后端的「全部就绪」空壳。
 
 要分开跑（比如只调试后端）：
 
 ```bash
 uv run loveless api --port 8765  # 后端：JSON API + SSE
 uv run loveless start            # 调度器：群聊大脑（另开终端）
-cd src/oldmony && npm run dev    # 前端：http://localhost:5173
+cd src/oldmoney && npm run dev    # 前端：http://localhost:5173
 ```
 
 只想试一轮接力：`uv run loveless start --once`。看群聊：`uv run loveless tail`。
@@ -79,8 +88,8 @@ cd src/oldmony && npm run dev    # 前端：http://localhost:5173
 - **失败不丢消息**：429 一类的失败不推进已读水位，播报一句后由调度器按退避（读 429 里的 `retry in Ns`）补跑。
   `sys`/`error` 播报不触发唤醒——否则「失败→播报→又唤醒」会烧穿配额。
 - **角色即配置，且存在库里**：角色的全部信息在 SQLite 的 `roles` 表（`.loveless/bus.sqlite3`），
-  前端「角色包」页或 `loveless add` 改完即生效，不用重启；`roles/*.yaml` 只是首次建库的种子
-  （只导一次，从库里删掉的角色不会被文件复活）和 `loveless roles-export` 的落盘格式。
+  前端「角色包」页或 `loveless add` 改完即生效，不用重启；仓库不内置任何角色，
+  `loveless roles-import/export <目录>` 用 yaml 做备份往返（导出文件不含密钥）。
 - **每个角色一套上游**：`base_url` / `auth_token` / `api_key` 三个字段，起 CLI 子进程时覆盖成
   `ANTHROPIC_BASE_URL` / `ANTHROPIC_AUTH_TOKEN` / `ANTHROPIC_API_KEY`；留空就是**不覆盖**，
   由 `claude` 按它自己的配置（环境里已有的 `ANTHROPIC_*` 或本机登录态）走。
@@ -123,14 +132,14 @@ uv run loveless selftest      # 全绿打印 n/n PASS，退出码 0
 键集、类型、null 口径、校验失败的 400 文案、密钥永不外泄）、
 **跨语言契约**（`types.ts` 的 interface 字段集逐个比对后端模型，前端 `r.json()` 是无校验
 cast，后端悄悄改键名只有这里会响）、每角色网关的环境注入、探针的状态码判定（打桩，不联网
-不起进程）、系统提示词拼装。它跑在临时目录里，不启动 claude、不联网、不碰 `.loveless/`
-与 `roles/` 的真实状态。
+不起进程）、系统提示词拼装。它跑在临时目录里，不启动 claude、不联网、
+不碰 `.loveless/` 的真实状态。
 
 ## 改表结构怎么办（预发布阶段的口径）
 
 **没发布过正式版本，所以群聊记录是开发数据：结构对不上就清空重建，不写保历史的迁移。**
 
-改了 `models.py` 里的列，就把 `models.SCHEMA_VERSION` 提一版。下一次开库时
+改了 `models/` 包里的列，就把 `models.SCHEMA_VERSION` 提一版。下一次开库时
 `db.migrate()` 会 DROP `db.REBUILD_TABLES` 里那几张表（messages / cursors / turns /
 queue_state）再按当前模型重建，并把新版本号记进 `meta`。
 
@@ -139,7 +148,7 @@ queue_state）再按当前模型重建，并把新版本号记进 `meta`。
 - `roles` —— 配置与密钥。跟着丢就得逐个重录网关地址与 token。加字段时
   `_add_missing_columns` 会自动 `ALTER TABLE ADD COLUMN` 补列（所以非主键列必须带
   `server_default`，否则 SQLite 不给存量表加非空列——这种补不上的列会直接报错，不静默跳过）。
-- `meta` —— `roles_seeded` 记账在这里，抹了它被删掉的角色会从 `roles/*.yaml` 里复活。
+- `meta` —— `schema_version` 等记账在这里（结构版本对照、角色缓存版本、调度器心跳）。
 
 主键改动补不了列，只能靠提版本走重建；想让某张表的数据活下来，就得自己写一段一次性的
 搬迁代码——预发布阶段不值得，真到要保历史那天再说。
@@ -162,7 +171,7 @@ queue_state）再按当前模型重建，并把新版本号记进 `meta`。
 | `LOVELESS_HEARTBEAT_MIN` | 0 | >0 时组长每隔 N 分钟被唤醒自查（心跳） |
 | `LOVELESS_RETRY_COOLDOWN` | 120 | 彻底失败后的补跑间隔（有 429 提示时以提示为准） |
 | `LOVELESS_DATA_DIR` | .loveless | SQLite（含角色表与密钥）与会话水位 |
-| `LOVELESS_DEFAULT_MODEL` / `LOVELESS_DEFAULT_EFFORT` | Fast / medium | 最终兜底：角色和所选大模型配置都没填 `model` / `effort` 时才用 |
+| `LOVELESS_DEFAULT_MODEL` / `LOVELESS_DEFAULT_EFFORT` | 空 / medium | 最终兜底：角色和所选大模型配置都没填 `effort` 时才用；模型全留空则不给 claude 注入 `--model`，由它自己的配置决定（不设写死的模型名，模型一律手动输入） |
 | `LOVELESS_PROBE_TIMEOUT` | 20 | 连通性测试打上游 `/v1/messages` 的超时（秒） |
 | `LOVELESS_PROBE_INSECURE` | 空 | 设 1 跳过 TLS 校验，自建网关用自签证书时才需要 |
 

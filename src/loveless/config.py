@@ -5,7 +5,7 @@
   LOVELESS_*   给**应用**用的配置。只有本模块读它（唯一入口 setting()）。
   ANTHROPIC_*  给 **claude CLI** 用的配置。应用不读、不解释、也不拿它当"全局兜底"，
                只随子进程环境原样透传。某个角色要走自己的网关/密钥，就写进 roles 表
-               （roles.runtime_env 负责注入）；没写就照 CLI 自己的配置走。
+               （runtime/env 的 runtime_env 负责注入）；没写就照 CLI 自己的配置走。
 
 把这条边界写死，是为了不让"后端读哪个环境变量"变成一件要猜的事：答案是只有 LOVELESS_。
 所有配置项都能用真实环境变量覆盖（load_dotenv 用 setdefault，不盖已有值），容器部署方便。
@@ -60,15 +60,12 @@ load_dotenv()
 
 DATA_DIR = Path(setting("DATA_DIR", ROOT / ".loveless"))
 DB_PATH = Path(setting("DB", DATA_DIR / "bus.sqlite3"))
-# 角色现在住在 SQLite（roles 表）里，这个目录只剩两个用途：
-# 首次启动的种子（空库时自动导入，只发生一次）+ loveless roles export 的默认落点。
-ROLES_DIR = Path(setting("ROLES_DIR", ROOT / "roles"))
 WORK_DIR = Path(setting("WORKDIR", ROOT / "work"))
 MEMORY_DIR = DATA_DIR / "memories"
 LOG_DIR = DATA_DIR / "logs"
 
-# 前端工程（内部代号 oldmony）
-FRONTEND_DIR = Path(setting("FRONTEND_DIR", SRC_DIR / "oldmony"))
+# 前端工程（内部代号 oldmoney）
+FRONTEND_DIR = Path(setting("FRONTEND_DIR", SRC_DIR / "oldmoney"))
 
 ROOM = setting("ROOM", "main")
 PORT = int(setting("PORT", "8765"))
@@ -107,7 +104,9 @@ TURN_TIMEOUT = float(setting("TURN_TIMEOUT", "1800"))
 MAX_CHAIN = int(setting("MAX_CHAIN", "6"))
 # >0 时，leader 每 N 分钟被唤醒自查一次（24/7 自主性的心跳）。
 HEARTBEAT_MIN = float(setting("HEARTBEAT_MIN", "0"))
-DEFAULT_MODEL = setting("DEFAULT_MODEL", "Fast")
+# 模型名没有任何写死的预设（写死的都失效过）：角色 → 配置 → 全留空时不给 claude 注入
+# --model，由它自己已有的配置决定上游；要兜底就显式设 LOVELESS_DEFAULT_MODEL。
+DEFAULT_MODEL = setting("DEFAULT_MODEL", "")
 DEFAULT_EFFORT = setting("DEFAULT_EFFORT", "medium")
 CLAUDE_BIN = setting("CLAUDE_BIN", "claude")
 # 上游网关容易限流：单轮内的快速重试次数与退避基数（秒），两次调用的最小间隔；
@@ -127,5 +126,5 @@ PROBE_INSECURE = setting("PROBE_INSECURE", "").strip().lower() in ("1", "true", 
 
 
 def ensure_dirs() -> None:
-    for d in (DATA_DIR, LOG_DIR, ROLES_DIR, WORK_DIR, MEMORY_DIR):
+    for d in (DATA_DIR, LOG_DIR, WORK_DIR, MEMORY_DIR):
         d.mkdir(parents=True, exist_ok=True)

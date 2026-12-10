@@ -10,12 +10,12 @@
     uv run loveless tail                   # 打印最近群聊
     uv run loveless roles / add / rm       # 角色包管理（存在 SQLite 的 roles 表里）
     uv run loveless probe dev              # 连通性测试：网关/密钥/模型能不能打通（一次 ping）
-    uv run loveless roles-import/export    # yaml 只是种子与备份格式
+    uv run loveless roles-import/export    # yaml 只是备份格式（显式路径）
 
 装好依赖后也可以直接 `.venv\\Scripts\\loveless.exe <子命令>`；
 `uv run python -m loveless <子命令>` 同样有效（见 __main__.py）。
 
-内部代号：后端包 loveless，前端工程 src/oldmony。
+内部代号：后端包 loveless，前端工程 src/oldmoney。
 """
 
 from __future__ import annotations
@@ -23,12 +23,16 @@ from __future__ import annotations
 import os
 import subprocess
 import sys
+import time
 from pathlib import Path
 from shutil import which
+from typing import Any
 
 import click
 
-from . import bus, config, roles, settings
+from . import config
+from .runtime import worker
+from .services import profiles as settings, protocol, roles, room as bus, seed
 
 HELP_OPTION_NAMES = {"help_option_names": ["-h", "--help"]}
 
@@ -90,7 +94,7 @@ def _start_vite(fe: Path, logs: Path, env: dict[str, str] | None = None) -> subp
     """起前端 vite；缺 node 或依赖时只提示、不报错（返回 None）。"""
     node, vite_bin = _node_paths()
     if not node or not vite_bin:
-        click.echo("· 找不到 node 或 src/oldmony/node_modules（先 cd src/oldmony && npm install），"
+        click.echo("· 找不到 node 或 src/oldmoney/node_modules（先 cd src/oldmoney && npm install），"
                    "跳过前端；后端照常运行")
         return None
     logs.mkdir(parents=True, exist_ok=True)
@@ -100,6 +104,18 @@ def _start_vite(fe: Path, logs: Path, env: dict[str, str] | None = None) -> subp
     except OSError as e:      # 起前端失败不该连带拖垮调度器与 API
         click.echo(f"· 前端启动失败：{e}；后端照常运行")
         return None
+
+
+def _wait_api_ready(server: Any, th: Any, timeout_s: float = 10.0) -> bool:
+    """盯 uvicorn 线程直到就绪；线程死了/超时仍未就绪都判 False。
+
+    uvicorn 在非主线程里绑定失败只会 sys.exit 掉那个线程，杀不死进程——
+    主线程不盯就会「全部就绪」地跑一个没有 API 的空壳（撞端口双开最常见）。
+    """
+    deadline = time.monotonic() + timeout_s
+    while not server.started and th.is_alive() and time.monotonic() < deadline:
+        time.sleep(0.05)
+    return bool(server.started)
 
 
 @click.group(context_settings=HELP_OPTION_NAMES)
@@ -129,7 +145,7 @@ def up(no_front: bool) -> None:
     procs: list[subprocess.Popen] = []
     stop = threading.Event()
 
-    from . import supervisor
+    from .runtime import supervisor
     sup = supervisor.Supervisor()
     th = threading.Thread(target=sup.run, daemon=True, name="supervisor")
     th.start()
@@ -142,6 +158,15 @@ def up(no_front: bool) -> None:
     server = uvicorn.Server(uconf)
     th2 = threading.Thread(target=server.run, daemon=True, name="api")
     th2.start()
+    # 绑定失败必须当场报错退出（fail-fast）：uvicorn 在 api 线程里 sys.exit 只死线程不杀进程。
+    if not _wait_api_ready(server, th2):
+        if th2.is_alive():
+            click.echo(f"✗ FastAPI 十秒未就绪（{config.HOST}:{config.PORT}），放弃启动", err=True)
+        else:
+            click.echo(f"✗ FastAPI 绑不上 {config.HOST}:{config.PORT}"
+                       f"——多半已有一个 loveless 在跑：先停旧的，或换 LOVELESS_PORT 再起", err=True)
+        sup.shutdown()
+        raise SystemExit(1)
     click.echo(f"✓ FastAPI: http://{config.HOST}:{config.PORT}  (接口文档 /api/docs)")
 
     vite = None
@@ -152,7 +177,7 @@ def up(no_front: bool) -> None:
             procs.append(vite)
             click.echo(f"✓ 前端启动中 → http://localhost:{config.FRONTEND_PORT}  (日志 .loveless/logs/up/vite.log)")
     else:
-        click.echo("· 未起前端（src/oldmony/ 缺失或 --no-front）；后端 API 仍可用")
+        click.echo("· 未起前端（src/oldmoney/ 缺失或 --no-front）；后端 API 仍可用")
 
     click.echo("\n全部就绪。Ctrl+C 退出（会一并收掉前端）。\n")
     try:
@@ -165,17 +190,20 @@ def up(no_front: bool) -> None:
     except KeyboardInterrupt:
         click.echo("\n正在停止……")
     finally:
-        sup.stop.set()
+        # 停调度器 + 杀在场 claude 子进程 + 取消排队轮次，全程不等待——
+        # 在场轮次因子进程被杀瞬间收尾（消息未丢，重启自动补跑）。
+        sup.shutdown()
         server.should_exit = True
         for p in procs:
-            p.terminate()
+            worker.kill_tree(p)        # vite 会拉 esbuild 孙进程，terminate 只杀一层
+        click.echo("✓ 已全部停止")
 
 
 @cli.command(context_settings=HELP_OPTION_NAMES)
 @click.option("--once", is_flag=True, help="处理完队列即退出（测试用）")
 def start(once: bool) -> None:
     """只启动调度器（群聊大脑，不提供服务）。"""
-    from . import supervisor
+    from .runtime import supervisor
 
     raise SystemExit(supervisor.main(once=once))
 
@@ -205,29 +233,36 @@ def dev(with_api: bool, reload: bool, no_front: bool, host: str) -> None:
     config.ensure_dirs()
     procs: list[subprocess.Popen] = []
     env = dict(os.environ)
+    api_proc: subprocess.Popen | None = None
     if with_api:
-        procs.append(subprocess.Popen(_uvicorn_cmd(host, config.PORT, reload),
-                                      cwd=str(config.ROOT), env=env))
+        api_proc = subprocess.Popen(_uvicorn_cmd(host, config.PORT, reload),
+                                    cwd=str(config.ROOT), env=env)
+        procs.append(api_proc)
     fe = config.FRONTEND_DIR
     if fe.is_dir() and not no_front:
         node, vite_bin = _node_paths()
         if node and vite_bin:
             procs.append(subprocess.Popen([node, vite_bin], cwd=str(fe), env=env))
         else:
-            click.echo("· 跳过前端（找不到 node 或 src/oldmony/node_modules）", err=True)
+            click.echo("· 跳过前端（找不到 node 或 src/oldmoney/node_modules）", err=True)
     if not procs:
-        click.echo("没有可启动的东西（--api / src/oldmony 目录）。", err=True)
+        click.echo("没有可启动的东西（--api / src/oldmoney 目录）。", err=True)
         raise SystemExit(2)
     click.echo(f"已启动 {len(procs)} 个进程：API http://{host}:{config.PORT} / "
                f"前端 http://localhost:{config.FRONTEND_PORT}  (Ctrl+C 停止)")
     try:
+        if api_proc is not None:
+            # 后端是命根子：它退出（绑不上端口或中途崩了）就不留一个连不上 API 的前端
+            rc = api_proc.wait()
+            click.echo(f"✗ 后端退出（exit {rc}）——整个 dev 一起收，报错看上面", err=True)
+            raise SystemExit(1)
         for p in procs:
             p.wait()
     except KeyboardInterrupt:
         pass
     finally:
         for p in procs:
-            p.terminate()
+            worker.kill_tree(p)    # terminate 只杀一层，vite 的 esbuild 孙进程会成孤儿
 
 
 @cli.command(context_settings=HELP_OPTION_NAMES)
@@ -239,7 +274,7 @@ def say(text: tuple[str, ...]) -> None:
     if not body:
         click.echo("说点什么呢。", err=True)
         raise SystemExit(2)
-    mentioned = roles.extract_mentions(body, roles.list_names())
+    mentioned = protocol.extract_mentions(body, roles.list_names())
     bus.post_human(body, mentions=mentioned)
     click.echo(f"已发送（点名：{', '.join(mentioned) or '无 → leader 接手'}）")
 
@@ -288,7 +323,7 @@ def roles_cmd() -> None:
     rs = roles.registry()
     if not rs:
         click.echo("（roles 表是空的，用 `uv run loveless add <名字> --prompt \"...\"` 建一个；"
-                   "有旧的 roles/*.yaml 就先 `uv run loveless roles-import`）")
+                   "有旧的角色 yaml 备份就 `uv run loveless roles-import <目录>` 导回来）")
         return
     for n, r in rs.items():
         eff = settings.effective_llm(r)
@@ -311,7 +346,7 @@ cli.add_command(roles_cmd, "roles")
 @click.option("--goal", default=None, help="角色目标，拼在系统提示词后面")
 @click.option("--backstory", default=None, help="角色背景，拼在系统提示词后面")
 @click.option("--model", default=None,
-              help="模型别名，如 Fast / Ultimate；留空=跟随系统级默认")
+              help="模型名，手输网关侧的名字，如 claude-sonnet-4-5；留空=跟随所选配置")
 @click.option("--wake", type=click.Choice(list(roles.WAKE_ONS)), default=None,
               help="唤醒规则：被 @ 才醒 / 全员发言都醒 / 永不自动醒")
 @click.option("--perm", type=click.Choice(list(roles.PERMISSION_MODES)),
@@ -405,14 +440,14 @@ def rm(name: str, yes: bool) -> None:
 @click.option("--base-url", "base_url", default=None, help="不读库，直接测这个网关")
 @click.option("--token", default=None, help="Bearer 密钥（配合 --base-url 测未落库的配置）")
 @click.option("--api-key", "api_key", default=None, help="x-api-key 密钥")
-@click.option("--model", default=None, help="模型别名")
+@click.option("--model", default=None, help="模型名，如 claude-sonnet-4-5")
 def probe(name: str | None, base_url: str | None, token: str | None, api_key: str | None,
           model: str | None) -> None:
     """连通性测试：`probe dev` 测已存角色，或 `probe --base-url ... --token ...` 测没存起来的配置。
 
     只往上游发一个 max_tokens=1 的 ping，绝不落库、不占轮次、不进群聊、不起 claude。
     """
-    from . import probe as probe_mod
+    from .services import probing as probe_mod
 
     saved = roles.load(name) if name else None
     if name and saved is None:
@@ -442,25 +477,25 @@ def probe(name: str | None, base_url: str | None, token: str | None, api_key: st
 
 
 @cli.command("roles-import", context_settings=HELP_OPTION_NAMES)
-@click.argument("src", required=False, default=None,
+@click.argument("src",
                 type=click.Path(exists=True, file_okay=False, dir_okay=True))
 @click.option("--overwrite", is_flag=True,
               help="同名角色用文件覆盖库里的（默认跳过）。导出的 yaml 不含密钥，"
                    "所以覆盖时库里已有的 auth_token / api_key 会被保留下来")
-def roles_import(src: str | None, overwrite: bool) -> None:
-    """把 roles/*.yaml 导进库。yaml 现在只是种子与导出格式，库里才是事实源。"""
-    n = roles.import_yaml_dir(src, overwrite=overwrite)
+def roles_import(src: str, overwrite: bool) -> None:
+    """把目录里的角色 yaml 导进库。yaml 只是备份格式，库里才是事实源。"""
+    n = seed.import_yaml_dir(src, overwrite=overwrite)
     click.echo(f"导入 {n} 个角色 → roles 表"
                + ("" if n else "（目录里没有可导入的 yaml，或同名都已存在）"))
 
 
 @cli.command("roles-export", context_settings=HELP_OPTION_NAMES)
-@click.argument("dst", required=False, default=None,
+@click.argument("dst",
                 type=click.Path(file_okay=False, dir_okay=True))
-def roles_export(dst: str | None) -> None:
+def roles_export(dst: str) -> None:
     """把库里的角色导成 yaml（备份/看 diff）。导出的文件**不含密钥**，密钥只留在库里。"""
-    n = roles.export_yaml_dir(dst)
-    click.echo(f"导出 {n} 个角色 → {dst or config.ROLES_DIR}（不含 auth_token / api_key）")
+    n = seed.export_yaml_dir(dst)
+    click.echo(f"导出 {n} 个角色 → {dst}（不含 auth_token / api_key）")
 
 
 @cli.command(context_settings=HELP_OPTION_NAMES)

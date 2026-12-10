@@ -31,7 +31,7 @@ htmlcov/
 # Node / frontend
 node_modules/
 .vite/
-src/oldmony/dist/
+src/oldmoney/dist/
 npm-debug.log*
 
 # Runtime state (loveless)
