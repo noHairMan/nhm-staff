@@ -35,12 +35,14 @@ from .base import _Model
 from .constants import (DEFAULT_PERMISSION_MODE, DEFAULT_WAKE_ON, PERMISSION_MODES,
                         SECRET_FIELDS, WAKE_ONS, MemberStatus)
 from .chat import Member, MemberState, Message, ReadState, SseHello, Totals, Turn
+from .group import Group, GroupBody, GroupPatch
 from .llm import (EffectiveLLM, LLMProfile, LLMProfileList, LLMProfilePatch,
                   LLMProfilePublic)
 from .probe import ProbeResult, ProbeSummary
 from .role import ProbeRequest, Role, RoleBase, RolePatch, RolePublic
 from .api import (MessagesResponse, Ok, RoleNameResponse, RolesResponse, SayBody,
-                  SayResponse, StatusResponse, WakeResponse, WorkdirResponse, WorkFile)
+                  SayResponse, StatusResponse, WakeResponse, WorkdirResponse, WorkFile,
+                  GroupNameResponse, GroupsResponse)
 
 # 旧公共名显式 re-export：`from loveless.schemas import X` 全仓零改动（M1 拆包）。
 __all__ = [
@@ -48,6 +50,7 @@ __all__ = [
     "WAKE_ONS", "MemberStatus",
     "Message", "Turn", "ReadState", "MemberState", "Totals", "Member", "SseHello",
     "RoleBase", "Role", "RolePublic", "RolePatch", "ProbeRequest",
+    "Group", "GroupBody", "GroupPatch", "GroupNameResponse", "GroupsResponse",
     "LLMProfile", "LLMProfilePublic", "LLMProfilePatch", "LLMProfileList", "EffectiveLLM",
     "ProbeResult", "ProbeSummary",
     "SayBody", "Ok", "MessagesResponse", "SayResponse", "RolesResponse",

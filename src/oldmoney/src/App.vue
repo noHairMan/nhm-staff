@@ -1,11 +1,12 @@
 <script setup lang="ts">
 import { ref } from 'vue'
+import Groups from './views/Groups.vue'
 import Room from './views/Room.vue'
 import Roles from './views/Roles.vue'
 
-// 当前页签。两页都 v-show 常驻：切换只藏显示，组件与编辑草稿都不销毁
-// （Roles 挂载即拉数据，等于应用启动就拉，无副作用）
-const tab = ref<'room' | 'roles'>('room')
+// 当前页签。三页都 v-show 常驻：切换只藏显示，组件与编辑草稿都不销毁
+// （Roles/Groups 挂载即拉数据，等于应用启动就拉，无副作用）
+const tab = ref<'room' | 'groups' | 'roles'>('room')
 </script>
 
 <template>
@@ -21,6 +22,11 @@ const tab = ref<'room' | 'roles'>('room')
           @click="tab = 'room'"
         >群聊</button>
         <button
+          :class="{ on: tab === 'groups' }"
+          :aria-current="tab === 'groups' ? 'page' : undefined"
+          @click="tab = 'groups'"
+        >组合</button>
+        <button
           :class="{ on: tab === 'roles' }"
           :aria-current="tab === 'roles' ? 'page' : undefined"
           @click="tab = 'roles'"
@@ -28,7 +34,8 @@ const tab = ref<'room' | 'roles'>('room')
       </nav>
     </header>
     <!-- 群聊页把「去角色包页」的引导冒泡上来，一步直达 -->
-    <Room v-show="tab === 'room'" :active="tab === 'room'" @go-roles="tab = 'roles'" />
+    <Room v-show="tab === 'room'" :active="tab === 'room'" @go-roles="tab = 'roles'" @go-groups="tab = 'groups'" />
+    <Groups v-show="tab === 'groups'" />
     <Roles v-show="tab === 'roles'" />
   </div>
 </template>

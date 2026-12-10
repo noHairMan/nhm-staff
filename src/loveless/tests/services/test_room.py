@@ -92,7 +92,7 @@ def t_cursor_watermark_counts_only_others() -> None:
 def t_turn_note_appends_then_turn_end_overwrites() -> None:
     """重试备注在 SQL 侧追加；收尾是整行覆盖——worker 的调用顺序就靠这个语义。"""
     tid = bus.turn_start(config.ROOM, "dev", "管理员发言")
-    running = bus.running_turns()
+    running = bus.running_turns(config.ROOM)
     assert [t.id for t in running] == [tid] and running[0].ended_at == ""
     bus.turn_note(tid, "重试 1/2：429")
     bus.turn_note(tid, "重试 2/2：529")
@@ -102,7 +102,7 @@ def t_turn_note_appends_then_turn_end_overwrites() -> None:
     with db.ro() as s:
         row = s.get(models.TurnRow, tid)
         assert (row.state, row.error, row.session_id, row.ended_at != "") == ("done", "", "sid-1", True)
-    assert bus.running_turns() == []
+    assert bus.running_turns(config.ROOM) == []
     assert bus.totals().model_dump() == {"turns": 1, "cost_usd": 0.5, "messages": 0}
     bus.turn_start(config.ROOM, "qa", "孤儿")
     assert bus.reap_stale_turns() == 1
@@ -158,7 +158,7 @@ def t_reap_stale_turns_writes_the_full_row() -> None:
         row = s.get(models.TurnRow, tid)
         assert row.state == "failed" and "孤儿" in row.error and row.ended_at != "", (
             row.state, row.error, row.ended_at)
-    assert bus.running_turns() == []
+    assert bus.running_turns(config.ROOM) == []
     assert bus.reap_stale_turns() == 0
 
 
@@ -187,7 +187,7 @@ def t_dirty_stored_values_stay_readable() -> None:
 
     tid = bus.turn_start(config.ROOM, "dev", "脏值")
     _raw_update("turns", "cost_usd", "不是数字", "id", tid)
-    t = [x for x in bus.running_turns() if x.id == tid][0]
+    t = [x for x in bus.running_turns(config.ROOM) if x.id == tid][0]
     assert t.cost_usd == 0.0 and t.state == "running", t
     assert c.get("/api/status").status_code == 200, c.get("/api/status").text
 

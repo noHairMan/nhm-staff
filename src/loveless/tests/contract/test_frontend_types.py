@@ -68,7 +68,8 @@ def t_frontend_typescript_types_match_the_backend_models() -> None:
              "Turn": schemas.Turn, "Member": schemas.Member, "Status": schemas.StatusResponse,
              "ProbeResult": schemas.ProbeResult, "WorkFile": schemas.WorkFile,
              "LLMProfilePublic": schemas.LLMProfilePublic, "LLMProfilePatch": schemas.LLMProfilePatch,
-             "LLMProfileList": schemas.LLMProfileList}
+             "LLMProfileList": schemas.LLMProfileList,
+             "Group": schemas.Group, "GroupPatch": schemas.GroupPatch}
     for name, model in pairs.items():
         assert name in ts, f"types.ts 里没有 interface {name}"
         want = set(model.model_fields) - {"ok"}       # 信封键 ok 前端只在类型里按需交叉

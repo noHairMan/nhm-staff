@@ -1,12 +1,14 @@
 """loveless 测试树（镜像 src/loveless 源码树）：selftest 薄 runner 按约定从这里收集 t_*。
 
-用例名单钉死在 PINNED_TEST_NAMES（现 106 名；内置角色与种子用例已随 roles/ 目录移除）；
-runner 断言收集结果与之全等，改名/漏搬/静默缩水都在门禁上红——要改名，先改这张钉版表。
-夹具统一住 harness.py（_isolate/_stub/_env/swap_db/_client/…）。
+用例名单钉死在 PINNED_TEST_NAMES（现 112 名；多组合改造新增 6 名：groups 域三条、
+Fleet 房间隔离、worker 分房会话、groups API 作用域）；runner 断言收集结果与之全等，
+改名/漏搬/静默缩水都在门禁上红——要改名，先改这张钉版表。
+夹具统一住 harness.py（_isolate/_stub/_env/swap_db/_client/_group/…）。
 """
 
 PINNED_TEST_NAMES = (
     "t_api_delete_and_wake",
+    "t_groups_api_crud_and_room_scope",
     "t_api_messages_payload_is_typed",
     "t_api_probe_and_workdir_shapes",
     "t_api_probe_keeps_type_errors_out_of_the_way",
@@ -32,8 +34,12 @@ PINNED_TEST_NAMES = (
     "t_failed_migration_does_not_leave_a_broken_engine",
     "t_format_respects_max_items",
     "t_format_survives_broken_entries",
+    "t_fleet_tracks_groups_and_isolates_rooms",
     "t_from_dict_normalizes_illegal_seed_values",
     "t_frontend_typescript_types_match_the_backend_models",
+    "t_groups_crud_and_name_grammar",
+    "t_groups_default_room_provisioned_once",
+    "t_groups_role_references_and_cascade",
     "t_hand_written_list_column_is_parsed",
     "t_illegal_enums_already_in_db_are_refused_on_write",
     "t_import_yaml_dir_skips_dirty_files",
@@ -111,5 +117,6 @@ PINNED_TEST_NAMES = (
     "t_wake_on_star_is_quoted",
     "t_worker_args_use_effective_llm",
     "t_worker_failure_masks_effective_secrets",
+    "t_worker_session_files_are_per_room",
     "t_write_inside_read_session_is_refused",
 )

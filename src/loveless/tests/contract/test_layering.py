@@ -13,16 +13,18 @@ import loveless
 # services 内部白名单邻接边（精确=按现状钉死）。design-A §2.1 的表先于 M8 写定：
 # probing→seed 是「候选拼装」落进 probing 后的事实边；roles→broadcast / profiles→room
 # 在 design 表里允许但从未落地。要加边，先改这张表再写代码——这是有意为之。
+# groups 是多组合改造加入的域：纯存取 + 花名册逻辑，不依赖 room（播报归 broadcast/api）。
 SERVICES_EDGES: dict[str, set[str]] = {
     "room": set(),                       # 最底：meta 记账人人都写，自己不依赖任何 services
     "masking": set(),                    # 叶
     "protocol": set(),                   # 叶
     "memory": set(),                     # 叶
     "roles": {"masking", "room"},
+    "groups": {"roles"},
     "profiles": {"masking", "roles"},
     "seed": {"masking", "profiles", "roles"},
     "probing": {"masking", "profiles", "roles", "room", "seed"},
-    "board": {"roles", "room"},
+    "board": {"groups", "roles", "room"},
     "broadcast": {"room"},
 }
 

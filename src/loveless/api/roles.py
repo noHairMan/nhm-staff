@@ -1,4 +1,5 @@
-"""角色包端点：列表 / PUT / DELETE / 连通性测试。（M8 自 api.py 逐字拆出）"""
+"""角色包端点：列表 / PUT / DELETE / 连通性测试。（M8 自 api.py 逐字拆出；
+多组合改造：角色播报发到收编它的每个组合，删除时摘除各组合的引用。）"""
 
 from __future__ import annotations
 
@@ -7,7 +8,7 @@ from fastapi import HTTPException
 from .. import config
 from ..core import LovelessRouter
 from ..schemas import ProbeRequest, ProbeResult, RoleNameResponse, RolePatch, RolesResponse
-from ..services import broadcast, profiles as settings, probing, roles, room as bus
+from ..services import broadcast, groups, profiles as settings, probing, roles, room as bus
 
 router = LovelessRouter()
 
@@ -15,8 +16,11 @@ router = LovelessRouter()
 @router.get("/api/roles", response_model=RolesResponse)
 def list_roles() -> RolesResponse:
     # RolePublic 里没有密钥原文，只有 *_set / *_hint；cursor_seen 是这里附加的读视图字段。
-    return RolesResponse(roles=[roles.public_view(r, cursor_seen=bus.get_cursor(config.ROOM, r.name) is not None)
-                                for r in roles.load_all().values()])
+    # 多组合后游标按 (房间, 角色) 记账，这里回答「在**任一**组合里上岗过没有」。
+    return RolesResponse(roles=[roles.public_view(
+        r, cursor_seen=any(bus.get_cursor(room, r.name) is not None
+                           for room in groups.rooms_of_role(r.name)))
+        for r in roles.load_all().values()])
 
 
 @router.put("/api/roles/{name}", response_model=RoleNameResponse)
@@ -27,7 +31,7 @@ def put_role(name: str, body: RolePatch) -> RoleNameResponse:
     # 校验不过它抛 LovelessBadRequest，全局漏斗折成 400 + str(e)
     # （原手写的两处 HTTPException(400) 与 except ValueError→400 收敛进漏斗）。
     r = roles.upsert_role(name, body.model_dump())
-    # 播报只说「网关用谁的」，永不说配的是哪把钥匙。
+    # 播报只说「网关用谁的」，永不说配的是哪把钥匙；发到收编它的每个组合
     eff = settings.effective_llm(r)
     if roles.has_credentials(r):
         gw = "已配独立网关"
@@ -35,7 +39,7 @@ def put_role(name: str, body: RolePatch) -> RoleNameResponse:
         gw = "跟随配置网关"
     else:
         gw = "未配独立上游"
-    broadcast.role_updated(r, eff, gw, name)
+    broadcast.role_updated(r, eff, gw, name, groups.rooms_of_role(r.name))
     return RoleNameResponse(name=r.name)
 
 
@@ -43,9 +47,11 @@ def put_role(name: str, body: RolePatch) -> RoleNameResponse:
 def del_role(name: str) -> RoleNameResponse:
     if not roles.name_ok(name):
         raise HTTPException(400, "角色名非法")
+    rooms = groups.rooms_of_role(name)       # 先记下它身在哪些组合，删完逐间播报
     if not roles.delete(name):
         raise HTTPException(404, "no such role")
-    broadcast.role_removed(name)
+    groups.remove_role_everywhere(name)      # 摘除引用：组合成员里不再躺死名字
+    broadcast.role_removed(name, rooms)
     return RoleNameResponse(name=name)
 
 

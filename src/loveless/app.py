@@ -17,7 +17,7 @@ from __future__ import annotations
 from fastapi.middleware.cors import CORSMiddleware
 
 from . import config
-from .api import chat, profiles, roles as roles_api, status
+from .api import chat, groups as groups_api, profiles, roles as roles_api, status
 from .core import LovelessAPI
 
 
@@ -35,6 +35,7 @@ def create_app() -> LovelessAPI:
     app.include_router(roles_api.router)
     app.include_router(profiles.router)
     app.include_router(status.router)
+    app.include_router(groups_api.router)
     app.enforce_contracts()
     return app
 

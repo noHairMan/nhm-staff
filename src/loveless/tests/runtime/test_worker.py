@@ -165,7 +165,7 @@ def t_run_turn_without_new_messages_is_free() -> None:
     with _stub(worker, "_run_claude", lambda *a, **k: calls.append(1) or _fake_proc()):
         res = worker.run_turn(roles.get("dev"), config.ROOM, ["dev"], "管理员发言")
     assert res["state"] == "idle" and calls == [], (res, calls)
-    assert bus.running_turns() == []
+    assert bus.running_turns(config.ROOM) == []
 
 
 
@@ -226,3 +226,30 @@ def t_request_stop_aborts_turn_without_broadcast() -> None:
         worker._stop.clear()
     assert bus.get_cursor(config.ROOM, "dev") is None, "停机也不许推进水位"
     assert bus.last_id(config.ROOM) == before, "停机路上不该再往群里发任何消息"
+
+
+
+def t_worker_session_files_are_per_room() -> None:
+    """同一角色进多个组合，claude 会话必须按 (房间, 角色) 分家——
+    共用一个 session 会把 A 组的对话上下文漏进 B 组。"""
+    from loveless.runtime import worker
+
+    roles.save(_role(name="dev"))
+    for room in ("main", "lab"):
+        bus.post_human(f"开工-{room}", room=room)
+    ok = _fake_proc({"type": "result", "result": "收到", "session_id": "sid-lab",
+                     "total_cost_usd": 0.0})
+    with _no_throttle(), _stub(worker, "_run_claude", lambda *a, **k: ok):
+        res = worker.run_turn(roles.get("dev"), "lab", ["dev"], "管理员发言")
+    assert res["session_id"] == "sid-lab" and res["state"] == "done", res
+    lab_file = config.DATA_DIR / "session_lab_dev.txt"
+    assert lab_file.is_file() and lab_file.read_text(encoding="utf-8") == "sid-lab"
+    # 跨用例防污染：别的用例可能给 main 写过会话文件，这里只断「没分家」这一件事
+    assert worker._load_sid("main", "dev") != "sid-lab", "两个房间的会话没分家"
+
+    # 读侧契约：分房文件优先；分房文件缺席时回退旧的单文件（老库升级续上下文）。
+    # 回退断言用没人动过的房名，避免撞上前面的分房文件。
+    assert worker._load_sid("lab", "dev") == "sid-lab"
+    (config.DATA_DIR / "session_dev.txt").write_text("legacy-sid", encoding="utf-8")
+    assert worker._load_sid("legacy-room", "dev") == "legacy-sid"
+    assert worker._load_sid("another-legacy", "dev") == "legacy-sid"

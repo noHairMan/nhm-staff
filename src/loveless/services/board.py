@@ -3,7 +3,10 @@
 api 的两个读端点（/api/status、/api/workdir）从「数据怎么拼」里退出来，只剩
 「解析→委托→序列化」。member_views 的拼装口径只有这里一份：实时状态来自调度器
 写入的 queue_state，已读水位来自 cursors，两者拼起来才能区分「空闲且已读完」
-「闲着但欠消息」「调度器根本没启动」。白名单边：board → roles, room。
+「闲着但欠消息」「调度器根本没启动」。
+多组合改造：member_views(room) 看的是**这个组合**的成员名单（悬空引用滤掉）——
+同一个角色在两个组合里可以一个是 working、一个是 idle。
+白名单边：board → groups, roles, room。
 """
 
 from __future__ import annotations
@@ -15,7 +18,7 @@ from pathlib import Path
 from .. import config
 from ..schemas import Member, ReadState, WorkFile, WorkdirResponse
 # bus：room 的旧名（原 api.py 的命名空间调用原样保留，读起来与基线逐字对得上）。
-from . import room as bus, roles
+from . import groups, room as bus, roles
 
 
 def _rel(p: Path, root: Path) -> str:
@@ -24,17 +27,18 @@ def _rel(p: Path, root: Path) -> str:
     return str(q).replace("\\", "/")
 
 
-def member_views() -> list[Member]:
-    """每个员工的「在不在干活 + 读到哪了」汇总。
+def member_views(room: str) -> list[Member]:
+    """组合 room 里每个成员的「在不在干活 + 读到哪了」汇总。
 
     状态来源分两层，互不混淆：
     - 实时状态来自调度器写入的 queue_state（排队/思考/冷却），调度器没跑就没有；
     - 已读水位来自 cursors，是持久事实：unread = 他还没处理的别人发言条数。
     两者拼起来才能区分「空闲且已读完」「闲着但欠消息」「调度器根本没启动」。
     """
-    names = roles.list_names()
-    states = bus.member_states(config.ROOM)
-    reads = bus.read_states(config.ROOM, names)
+    reg = roles.registry()
+    names = groups.effective_roster(room, reg)
+    states = bus.member_states(room)
+    reads = bus.read_states(room, names)
     sup_live, _ = bus.supervisor_status()
 
     out: list[Member] = []

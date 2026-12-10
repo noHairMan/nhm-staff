@@ -285,10 +285,11 @@ def turn_note(turn_id: str, note: str) -> None:
                   .values(error=TurnRow.error + sep + note[:300]))
 
 
-def running_turns() -> list[Turn]:
+def running_turns(room: str) -> list[Turn]:
+    """某房间里还在跑的轮次（多组合后「谁在思考」按房间看）。"""
     with db.ro() as s:
         return [r.to_turn() for r in s.scalars(
-            select(TurnRow).where(TurnRow.state == "running")
+            select(TurnRow).where(TurnRow.state == "running", TurnRow.room == room)
             .order_by(TurnRow.started_at, TurnRow.id)).all()]
 
 

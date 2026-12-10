@@ -6,6 +6,7 @@ from pydantic import BaseModel, Field
 
 from .base import _Model
 from .chat import Member, Message, Totals, Turn
+from .group import Group, GroupBody, GroupPatch
 from .role import RolePublic
 
 
@@ -19,6 +20,7 @@ class SayBody(BaseModel):
     text: str = Field(min_length=1, max_length=20000)
     sender: str | None = None        # 缺省用 config.HUMAN_SENDER
     mentions: list[str] | None = None
+    room: str | None = None          # 发到哪个组合（缺省 = 默认组合）
 
 
 class Ok(_Model):
@@ -43,6 +45,14 @@ class RolesResponse(Ok):
 
 
 class RoleNameResponse(Ok):
+    name: str
+
+
+class GroupsResponse(Ok):
+    groups: list[Group] = Field(default_factory=list)
+
+
+class GroupNameResponse(Ok):
     name: str
 
 

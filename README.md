@@ -14,18 +14,19 @@ src/
     config.py       路径与开关（全部可用 LOVELESS_* 环境变量覆盖）
     core/           基座三层：db（一条共享连接 + 一把可重入锁、会话、建表与轻量迁移）
                     · errors（域错误）· fastapi（LovelessAPI/LovelessRouter 基座）
-    schemas/        数据定义（pydantic）包：base·role·chat·llm·api·probe·constants
-                    —— 角色/消息/轮次等记录 + API 请求体 + API 响应体
-    models/         表定义（SQLAlchemy ORM）包：role·chat·llm——列、类型、索引，
+    schemas/        数据定义（pydantic）包：base·role·chat·llm·group·api·probe·constants
+                    —— 角色/消息/轮次/组合等记录 + API 请求体 + API 响应体
+    models/         表定义（SQLAlchemy ORM）包：role·chat·llm·group——列、类型、索引，
                     以及 行 ↔ 记录 的转换
     services/       仓储与领域规则：room（消息总线+已读水位）· roles（角色包规则）
-                    · profiles（llm_profiles 配置与解析链）· seed（yaml 备份导入/导出）
+                    · groups（组合=房间+成员名单）· profiles（llm_profiles 配置与解析链）
+                    · seed（yaml 备份导入/导出）
                     · memory · probing（连通性探针）· board · broadcast
                     · masking（密钥脱敏）· protocol
-    runtime/        进程层：env · worker（一轮 = 一次 `claude -p --resume <session>` 调用）
-                    · supervisor（调度器：谁该醒、接力几层、失败了怎么退避）
-    api/            FastAPI 路由 chat·roles·profiles·status 四 router + app.py 组合根
-                    （/api/messages /api/say /api/roles /api/llm-profiles /api/status /api/stream ...）
+    runtime/        进程层：env · worker（一轮 = 一次 `claude -p --resume <session>` 调用，
+                    会话按 房间×角色 分文件）· supervisor（每组合一个调度器 + Fleet 跟随组合表启停）
+    api/            FastAPI 路由 chat·roles·profiles·status·groups 五 router + app.py 组合根
+                    （/api/messages /api/say /api/roles /api/llm-profiles /api/groups /api/status /api/stream ...）
     cli.py          命令入口（Click，命令名 `loveless`）
     selftest.py     回归自检 runner + tests/ 用例树（core/models/services/runtime/api/contract）
   oldmoney/        前端 Vue 3 + TS + Vite（独立工程，dev 时代理 /api → :8765）
@@ -72,16 +73,25 @@ uv run loveless start            # 调度器：群聊大脑（另开终端）
 cd src/oldmoney && npm run dev    # 前端：http://localhost:5173
 ```
 
-只想试一轮接力：`uv run loveless start --once`。看群聊：`uv run loveless tail`。
+只想试一轮接力：`uv run loveless start --once`。看群聊：`uv run loveless tail`（`--room` 选组合）。
 全部子命令：`uv run loveless --help`（`up` / `start` / `api` / `dev` / `say` / `tail` /
-`roles` / `add` / `rm` / `probe` / `roles-import` / `roles-export` / `selftest`）。
+`roles` / `add` / `rm` / `groups` / `group-add` / `group-rm` / `probe` /
+`roles-import` / `roles-export` / `selftest`）。
 
 > 命令名 `loveless` 来自 `pyproject.toml` 的 `[project.scripts]`，`uv run` 会自动同步环境，所以
 > `uv run loveless ...` 直接可用。等价写法：`uv run python -m loveless ...`。
 
 ## 关键行为
 
-- **员工不常驻**：一条唤醒起一次 CLI 进程，靠 `--resume <session_id>` 续记忆（水位存在 `.loveless/session_*.txt`）。
+- **组合（多群聊）**：一个组合 = 一条独立群聊（组合名即房间名，建好不可改）+ 一份成员名单。
+  每个组合一个调度器（`runtime.supervisor.Fleet` 跟随组合表启停），唤醒/点名/值班监督/
+  接力熔断**只在组内成员里生效**——跨组合 @ 视同路人。组合表为空时首启自动建默认组合
+  （收编现有全部角色），老库升级零感知连续。删除组合不删群聊历史（按房间留档在库里）。
+- **角色可复用**：角色住在 `roles` 表，组合只存角色名的引用——同一角色可以进任意多个
+  组合，配置只有一份。claude 会话按 **房间×角色** 分文件（`session_<房间>_<角色>.txt`），
+  同一角色在两个组合里的上下文互不串；旧的单文件 `session_<角色>.txt` 作只读回退
+  （默认房间续上老上下文，新组合从零开始）。删角色时引用从各组合自动摘除。
+- **员工不常驻**：一条唤醒起一次 CLI 进程，靠 `--resume <session_id>` 续记忆。
   崩了重启不丢上下文，天然适合 24/7 与容器部署。
 - **唤醒规则**：管理员发言 → 被 @ 的角色醒，没人 @ 就交给值班角色（`wake_on: "*"`）；员工发言 → 只有被 @ 到的角色醒；
   接力超过 `LOVELESS_MAX_CHAIN` 层自动熔断，等管理员再次发言。
@@ -143,11 +153,13 @@ cast，后端悄悄改键名只有这里会响）、每角色网关的环境注�
 `db.migrate()` 会 DROP `db.REBUILD_TABLES` 里那几张表（messages / cursors / turns /
 queue_state）再按当前模型重建，并把新版本号记进 `meta`。
 
-不清空的只有两张，这也是这套口径存在的理由：
+不清空的只有配置与记账表，这也是这套口径存在的理由：
 
-- `roles` —— 配置与密钥。跟着丢就得逐个重录网关地址与 token。加字段时
-  `_add_missing_columns` 会自动 `ALTER TABLE ADD COLUMN` 补列（所以非主键列必须带
-  `server_default`，否则 SQLite 不给存量表加非空列——这种补不上的列会直接报错，不静默跳过）。
+- `roles` / `llm_profiles` / `groups` —— 配置与密钥。跟着丢就得逐个重录网关地址与
+  token、重排组合名单。加字段时 `_add_missing_columns` 会自动 `ALTER TABLE ADD COLUMN`
+  补列（所以非主键列必须带 `server_default`，否则 SQLite 不给存量表加非空列——
+  这种补不上的列会直接报错，不静默跳过）；新表由 `create_all` 兜出来（groups 就是
+  这么加的，没提版本、没动老数据）。
 - `meta` —— `schema_version` 等记账在这里（结构版本对照、角色缓存版本、调度器心跳）。
 
 主键改动补不了列，只能靠提版本走重建；想让某张表的数据活下来，就得自己写一段一次性的

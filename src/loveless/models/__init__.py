@@ -20,6 +20,7 @@ M3 起按域拆为 chat / role / llm 三个子模块（自 models.py 拆出）�
 # 引用与 roles 的 from .models import MetaRow 保持零改动。
 from ..core.db import Base, JsonList, JsonDict, MetaRow, SCHEMA_VERSION
 from .chat import CursorRow, MessageRow, QueueStateRow, TurnRow
+from .group import GroupRow
 from .llm import LLMProfileRow
 from .role import RoleRow, role_values
 
@@ -27,6 +28,7 @@ from .role import RoleRow, role_values
 __all__ = [
     "MessageRow", "CursorRow", "TurnRow", "QueueStateRow",
     "RoleRow", "role_values",
+    "GroupRow",
     "LLMProfileRow",
     "Base", "JsonList", "JsonDict", "MetaRow", "SCHEMA_VERSION",
 ]

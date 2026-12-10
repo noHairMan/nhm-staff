@@ -16,7 +16,7 @@ from sqlalchemy import func, inspect as sa_inspect, select, text
 
 from loveless import config, models
 from loveless.core import db
-from loveless.services import roles, room as bus
+from loveless.services import groups as groups_svc, roles, room as bus
 
 _TMP_ROOT = Path(".")
 
@@ -202,6 +202,19 @@ def _wipe_profiles() -> None:
 
 
 
+def _wipe_groups() -> None:
+    """清空 groups：组合用例之间必须互不污染（多组合改造的配置表）。"""
+    with db.tx() as s:
+        s.execute(sa_delete(models.GroupRow))
+
+
+
+def _group(name: str = "main", members: list[str] | tuple = (), note: str = ""):
+    """造一个组合（默认收编空名单）：多数用例只要「这个房间存在 + 这些人在里面」。"""
+    return groups_svc.create(name, members=list(members), note=note)
+
+
+
 def _client():
     """跑在临时库上的 TestClient：自检的 config 已被 _isolate 指到临时目录。"""
     from fastapi.testclient import TestClient
@@ -301,7 +314,7 @@ def _ts_interfaces(text: str) -> dict[str, list[str]]:
 
 
 def _reset_state() -> None:
-    """每条用例前清场：记忆删文件，角色删表行，并让缓存失效。"""
+    """每条用例前清场：记忆删文件，角色/组合删表行，并让缓存失效。"""
     config.ensure_dirs()
     for d in (config.MEMORY_DIR, config.WORK_DIR):
         if not d.is_dir():
@@ -311,5 +324,6 @@ def _reset_state() -> None:
     roles.reset_process_state()
     roles.list_names()                      # 头一条用例前表可能还不存在，先让它建出来
     _wipe_roles()
+    _wipe_groups()
     _wipe_runtime()
     bus.meta_bump(roles._VERSION_KEY)       # 缓存版本号照样推进，和 reset 一起双保险

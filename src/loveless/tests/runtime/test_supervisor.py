@@ -59,9 +59,11 @@ from loveless.tests.harness import (
 def t_supervisor_wakes_mentioned_then_breaks_the_chain() -> None:
     """两条防线此前零覆盖：员工互 @ 到上限必须熔断，且熔断只播报不再排人。"""
     from loveless.runtime import supervisor
+    from loveless.services import groups
 
     for n in ("dev", "qa"):
         roles.save(_role(name=n))
+    groups.create(config.ROOM, members=["dev", "qa"])      # 多组合后唤醒只在组内生效
     sup = supervisor.Supervisor()
     assert sup.dispatch() == 0                      # 没有比构造时更新的消息
 
@@ -96,9 +98,11 @@ def t_supervisor_wakes_mentioned_then_breaks_the_chain() -> None:
 def t_supervisor_leader_supervises_and_retry_backoff_is_parsed() -> None:
     """wake_on='*' 的值班角色要盯每一条员工发言；429 提示的等待秒数要夹在 [20, 上限] 里。"""
     from loveless.runtime import supervisor
+    from loveless.services import groups
 
     roles.save(_role(name="leader", wake_on="*"))
     roles.save(_role(name="dev"))
+    groups.create(config.ROOM, members=["leader", "dev"])  # 监督只在同组合内生效
     sup = supervisor.Supervisor()
     bus.post(config.ROOM, "dev", "干完了", "msg", {"chain": 2, "mentions": []})
     sup.dispatch()
@@ -109,3 +113,44 @@ def t_supervisor_leader_supervises_and_retry_backoff_is_parsed() -> None:
     assert supervisor._parse_retry_after("retry in 1s") == 20.0          # 下界：热循环更贵
     assert supervisor._parse_retry_after("retry in 999999s") == config.RETRY_COOLDOWN_CAP
     assert supervisor._parse_retry_after("") == config.RETRY_COOLDOWN
+
+
+
+def t_fleet_tracks_groups_and_isolates_rooms() -> None:
+    """多组合的核心承诺：每个组合一个 Supervisor；唤醒/点名/监督只在组内生效。"""
+    from loveless.runtime import supervisor
+    from loveless.services import groups
+
+    roles.save(_role(name="dev"))
+    roles.save(_role(name="qa"))
+    roles.save(_role(name="boss", wake_on="*"))
+    groups.create("g1", members=["dev", "boss"])
+    groups.create("g2", members=["qa"])
+    fleet = supervisor.Fleet()
+    try:
+        with _stub(supervisor.Supervisor, "run", lambda self, once=False: None):
+            fleet.sync()                    # 线程空转即退：测试只要书账对得上
+        assert set(fleet.sups) == {"g1", "g2"}, set(fleet.sups)
+
+        # 管理员在 g1 同时点名 dev 和 qa：只有组内的 dev 醒，qa 是隔壁组合的人
+        bus.post("g1", "管理员", "@dev @qa 都来", "msg", {"human": True, "mentions": ["dev", "qa"]})
+        assert fleet.sups["g2"].dispatch() == 0, "隔壁房间的消息不该唤醒 g2"
+        assert fleet.sups["g1"].dispatch() == 1
+        assert _drain(fleet.sups["g1"]) == [("dev", 1)], _drain(fleet.sups["g1"])
+
+        # 员工发言的值班角色监督同样只在组内：qa 说话不惊动 g1 的 boss
+        bus.post("g2", "qa", "干完了", "msg", {"chain": 1, "mentions": []})
+        assert fleet.sups["g2"].dispatch() == 1
+        assert _drain(fleet.sups["g2"]) == [], "g2 没有 leader，也没有被 @ 的人"
+        assert _drain(fleet.sups["g1"]) == []
+
+        # 组合表变化 → sync 跟随：删掉 g1 后它的 Supervisor 退场，新建的组合进场
+        groups.delete("g1")
+        groups.create("g3", members=["dev"])
+        with _stub(supervisor.Supervisor, "run", lambda self, once=False: None):
+            fleet.sync()
+        assert set(fleet.sups) == {"g2", "g3"}, set(fleet.sups)
+    finally:
+        fleet.shutdown()
+        from loveless.runtime import worker
+        worker._stop.clear()        # shutdown 会置全局停机位，别漏进后面的 worker 用例

@@ -1,16 +1,20 @@
 <script setup lang="ts">
 import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import { api, subscribe } from '../api/client'
-import type { Member, Message, Status, WorkFile } from '../types'
+import type { Group, Member, Message, Status, WorkFile } from '../types'
 
 // App 壳传进来的「当前页签是不是群聊」：窄屏浮动按钮只在群聊页出现
 const props = defineProps<{ active?: boolean }>()
-// 空态引导去角色包页创建，App 壳负责切页签
-const emit = defineEmits<{ (e: 'goRoles'): void }>()
+// 空态引导去角色包/组合页创建，App 壳负责切页签
+const emit = defineEmits<{ (e: 'goRoles'): void; (e: 'goGroups'): void }>()
 
 // 与后端 config.HUMAN_SENDER 默认值一致：界面靠它区分管理员发言与员工发言
 const HUMAN = '管理员'
 
+// 多组合：groupList 是组合花名册，room 是当前选中的组合（组合名即房间名）。
+// 消息流 / SSE / 发言 / 状态页全部按 room 作用域；切组合 = 换一条群聊。
+const groupList = ref<Group[]>([])
+const room = ref('')
 const msgs = ref<Message[]>([])
 const draft = ref('')
 const status = ref<Status | null>(null)
@@ -116,9 +120,21 @@ function onEnter(e: KeyboardEvent) {
   say(draft.value)
 }
 
+async function loadGroups() {
+  try {
+    const g = await api.groups()
+    groupList.value = g.groups
+    // 当前组合被删了（或首次进入没选）：退到第一个组合；一个都没有就保持空串走空态
+    if (room.value && !g.groups.some((x) => x.name === room.value)) room.value = ''
+    if (!room.value && g.groups.length) room.value = g.groups[0].name
+  } catch {
+    /* 后端没起，界面上已提示离线 */
+  }
+}
+
 async function refreshStatus() {
   try {
-    const [s, w] = await Promise.all([api.status(), api.workdir()])
+    const [s, w] = await Promise.all([api.status(room.value || undefined), api.workdir()])
     status.value = s
     files.value = w.files
   } catch {
@@ -142,7 +158,7 @@ async function say(text: string) {
   sending.value = true
   error.value = ''
   try {
-    await api.say(t)
+    await api.say(t, room.value || undefined)
     draft.value = ''
     await tick()
     refreshStatus()
@@ -156,7 +172,7 @@ async function say(text: string) {
 
 async function tick() {
   try {
-    const r = await api.messages(msgs.value[msgs.value.length - 1]?.id)
+    const r = await api.messages(msgs.value[msgs.value.length - 1]?.id, room.value || undefined)
     r.messages.forEach(push)
     live.value = true
     error.value = ''
@@ -177,16 +193,9 @@ async function retry() {
   }
 }
 
-onMounted(async () => {
-  const first = await api.messages().catch((e) => {
-    // 具体原因写进 error，首屏空态块里配启动命令 + 重试按钮
-    error.value = `连不上后端：${(e as Error).message}`
-    return null
-  })
-  if (first) {
-    first.messages.forEach(push)
-    live.value = true
-  }
+/** 打开 SSE：切组合时会先停旧流再开新流（room 参数决定订阅哪个房间）。 */
+function openStream() {
+  stop?.()
   stop = subscribe(
     (m) => {
       push(m)
@@ -201,17 +210,38 @@ onMounted(async () => {
       live.value = true
       void tick()
     },
+    room.value || undefined,
   )
+}
+
+// 切组合：换一条群聊——清空消息缓冲、重拉首页、重开 SSE、刷一次状态
+watch(room, async (r, old) => {
+  if (r === old) return
+  msgs.value = []
+  byId.clear()
+  error.value = ''
+  if (!r) return
+  openStream()
+  await tick()
+  refreshStatus()
+})
+
+onMounted(async () => {
+  // loadGroups 会把 room 从 '' 设为第一个组合 → 触发下面的 room watch：
+  // 首页消息、SSE 流、状态刷新都只走 watch 这一条路，不在挂载里再拉一遍（双流竞态）
+  await loadGroups()
   refreshStatus()
   poll = window.setInterval(() => {
     refreshStatus()
+    // 组合花名册低频变化：每 4s 顺带对齐一次（组合页增删后回到群聊页 4s 内生效）
+    loadGroups()
     if (!live.value) void tick()
   }, 4000) as unknown as number
   wideMq.addEventListener('change', onWide)
   window.addEventListener('keydown', onKey)
 })
 
-// 切去角色包页时收起抽屉，回来不带着遮罩
+// 切去别的页签时收起抽屉，回来不带着遮罩
 watch(
   () => props.active,
   (v) => {
@@ -301,6 +331,28 @@ function fileSize(n: number) {
 <template>
   <div class="body">
     <div class="main">
+      <!-- 组合切换条：一条组合一个频道；空花名册时给「去建组合」的引导 -->
+      <div class="rooms" role="tablist" aria-label="组合切换">
+        <button
+          v-for="g in groupList"
+          :key="g.name"
+          role="tab"
+          :class="['room-tab', { on: g.name === room }]"
+          :aria-selected="g.name === room"
+          :title="g.note || g.name"
+          @click="room = g.name"
+        >
+          <span :class="['dot', g.name === room ? 'on' : '']" />
+          {{ g.name }}
+          <span class="cnt">{{ g.members.length }}</span>
+        </button>
+        <button v-if="!groupList.length" class="room-tab none" @click="emit('goGroups')">
+          还没有组合，去「组合」页建一个 →
+        </button>
+        <span class="spacer" />
+        <span v-if="room" class="dim cur" :title="room">当前：{{ room }}</span>
+      </div>
+
       <div ref="log" class="log" role="log" aria-label="群聊消息" @scroll="updateJump">
         <!-- 首次连不上：给启动命令 + 重试按钮，别让用户干瞪眼 -->
         <div v-if="error && !msgs.length" class="empty log-empty">
@@ -310,6 +362,9 @@ function fileSize(n: number) {
           <button class="btn" :disabled="connecting" @click="retry">重试连接</button>
         </div>
         <p v-else-if="error" class="msg err">{{ error }}</p>
+        <div v-else-if="!room && groupList.length" class="empty log-empty">
+          <p>选一个组合开始对话。</p>
+        </div>
 
         <div v-for="m in msgs" :key="m.id" :class="['msg', cls(m)]">
           <div class="head">
@@ -345,11 +400,14 @@ function fileSize(n: number) {
       <div class="composer">
         <textarea
           v-model="draft"
-          placeholder="以管理员身份发言；用 @角色名 点名，不点名则交给值班角色。Enter 发送，Shift+Enter 换行"
+          :placeholder="room
+            ? `以管理员身份对「${room}」发言；用 @角色名 点名，不点名则交给值班角色。Enter 发送，Shift+Enter 换行`
+            : '先选一个组合再发言'"
+          :disabled="!room"
           @keydown="onEnter"
         />
-        <button class="btn sec" :disabled="sending" @click="say('请各位汇报当前进展、产出与阻塞。')">催进度</button>
-        <button class="btn" :disabled="sending || !draft.trim()" @click="say(draft)">发送</button>
+        <button class="btn sec" :disabled="sending || !room" @click="say('请各位汇报当前进展、产出与阻塞。')">催进度</button>
+        <button class="btn" :disabled="sending || !draft.trim() || !room" @click="say(draft)">发送</button>
       </div>
     </div>
 
@@ -361,7 +419,7 @@ function fileSize(n: number) {
       <div class="row">
         <span :class="['dot', supLive ? 'on' : '']" />
         {{ supLive ? '调度器在跑' : '调度器未启动' }}
-        <span v-if="status?.room" class="r" :title="status?.room">{{ status?.room }}</span>
+        <span v-if="room" class="r" :title="room">{{ room }}</span>
       </div>
       <p v-if="status && !supLive" class="hint">
         员工现在不会醒来。跑 <code>uv run loveless start</code>
@@ -370,12 +428,12 @@ function fileSize(n: number) {
         <div><b class="mono">{{ status.totals.turns }}</b><span>总轮次</span></div>
         <div><b class="mono">{{ status.totals.messages }}</b><span>消息数</span></div>
         <div><b class="mono">${{ status.totals.cost_usd }}</b><span>总成本</span></div>
-        <div><b class="mono">#{{ status.latest_seq }}</b><span>群内序号</span></div>
-        <div><b class="mono">{{ status.concurrency }}</b><span>并发</span></div>
+        <div><b class="mono">#{{ status.latest_seq }}</b><span>本组序号</span></div>
+        <div><b class="mono">{{ status.concurrency }}</b><span>并发/组</span></div>
         <div><b class="mono">{{ status.max_chain }}</b><span>接力上限</span></div>
       </div>
 
-      <h3>员工状态</h3>
+      <h3>本组成员</h3>
       <div v-for="x in members" :key="x.name" :class="['member', `hue-${hue(x.name)}`]">
         <div class="mrow">
           <span class="avatar">{{ monogram(x.name) }}</span>
@@ -391,12 +449,13 @@ function fileSize(n: number) {
         </div>
       </div>
       <div v-if="!members.length" class="empty">
-        <p>还没有角色包，先去创建第一个 AI 员工。</p>
-        <button class="btn sec mini" @click="emit('goRoles')">去角色包页创建</button>
+        <p v-if="room">这个组合还没有成员。去「组合」页勾选角色（同一角色可以进多个组合）。</p>
+        <p v-else>还没有组合。先建组合，再把角色勾进去。</p>
+        <button class="btn sec mini" @click="emit('goGroups')">去组合页编排</button>
       </div>
 
       <div v-if="members.length" class="tools">
-        <button class="btn sec" @click="api.wake()">全员汇报</button>
+        <button class="btn sec" @click="api.wake(undefined, undefined, room || undefined)">全员汇报</button>
       </div>
 
       <h3>进行中的轮次</h3>
@@ -422,6 +481,26 @@ function fileSize(n: number) {
 </template>
 
 <style scoped>
+/* 组合切换条：横排频道签，贴着消息区顶部 */
+.rooms {
+  display: flex; align-items: center; gap: 6px; flex-wrap: wrap;
+  padding: 8px 14px; border-bottom: 1px solid var(--line-soft); background: var(--well);
+}
+.room-tab {
+  display: inline-flex; align-items: center; gap: 6px;
+  background: transparent; border: 1px solid var(--line-soft); border-radius: var(--r-pill);
+  color: var(--mut); padding: 3px 12px; font-size: 12.5px; cursor: pointer;
+}
+.room-tab:hover { color: var(--fg); border-color: var(--line); }
+.room-tab.on {
+  color: var(--brand); border-color: var(--brand);
+  background: color-mix(in srgb, var(--brand) 10%, transparent);
+}
+.room-tab.none { border-style: dashed; }
+.room-tab .cnt { font-size: 11px; color: var(--mut); }
+.room-tab.on .cnt { color: var(--brand); }
+.cur { font-size: 12px; max-width: 200px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+
 /* 双字 monogram 在 22px 圆标里排不下默认字号，压一档 */
 .avatar {
   font-size: 10px;

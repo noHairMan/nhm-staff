@@ -108,6 +108,22 @@ export interface LLMProfileList {
   profiles: LLMProfilePublic[]
 }
 
+// 一个组合 = 一条独立群聊（组合名即房间名，不可改）+ 一份可复用角色的成员名单。
+// 同一角色可以进任意多个组合；成员名允许暂时悬空（后端按「成员 ∩ 现存角色」过滤）。
+export interface Group {
+  name: string
+  members: string[]
+  note: string
+  updated: string
+}
+
+// PUT /api/groups/{name} 的请求体：members 整表覆盖（勾选框整组提交），
+// 不传 = 保持原值。清洗在后端 _clean_members 一处。
+export interface GroupPatch {
+  members?: string[]
+  note?: string
+}
+
 // stage 取值：ok | limited | auth | model | http | tls | timeout | dns | connect | invalid | cli
 // （open union：后端加新阶段时前端不至于编译不过，渲染处按未知值兜底原样显示）
 export interface ProbeResult {

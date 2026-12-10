@@ -14,6 +14,7 @@ import os
 import subprocess
 import threading
 import time
+from pathlib import Path
 
 from .. import config
 from ..services import masking, memory, profiles as settings, protocol, roles, room as bus
@@ -112,7 +113,9 @@ def build_prompt(room: str, new_msgs: list[bus.Message]) -> str:
     return "\n".join(lines)
 
 
-def system_prompt(role: roles.Role, roster: list[str]) -> str:
+def system_prompt(role: roles.Role, roster: list[str], room: str | None = None) -> str:
+    """追加在角色系统提示词后面的群聊协议。room = 本轮所在房间（组合名）：
+    一个角色可以同时进多个组合，协议里报的房间名必须是**这一轮**的那个。"""
     parts = [role.prompt.rstrip()]
     if role.goal:
         parts.append(f"\n\n## 你的目标\n{role.goal}")
@@ -123,10 +126,27 @@ def system_prompt(role: roles.Role, roster: list[str]) -> str:
         mem_block = memory.format_for_prompt(role.name)
         if mem_block:
             parts.append(f"\n\n{mem_block}")
-    parts.append("\n\n" + protocol.PROTOCOL.format(room=config.ROOM, roster=", ".join(roster),
+    parts.append("\n\n" + protocol.PROTOCOL.format(room=room or config.ROOM,
+                                    roster=", ".join(roster),
                                     workdir=str(config.WORK_DIR),
                                     sender=config.HUMAN_SENDER))
     return "".join(parts)
+
+
+def _session_file(room: str, role_name: str) -> Path:
+    """claude 会话 id 存放处，按 (房间, 角色) 一份——同一角色进多个组合时，
+    两个房间的对话上下文必须各聊各的，共用一个 session 会把 A 组的话漏进 B 组。
+    老库升级的兼容：分房文件还没落出来之前，回退读旧的单文件 session_<角色>.txt
+    （只读不改名）——默认房间续上旧上下文，新房间从零开始，成功一轮后自然分家。"""
+    return config.DATA_DIR / f"session_{room}_{role_name}.txt"
+
+
+def _load_sid(room: str, role_name: str) -> str:
+    f = _session_file(room, role_name)
+    if f.is_file():
+        return f.read_text(encoding="utf-8").strip()
+    legacy = config.DATA_DIR / f"session_{role_name}.txt"       # 单房间时代的旧文件
+    return legacy.read_text(encoding="utf-8").strip() if legacy.is_file() else ""
 
 
 def _last_result_json(raw: str) -> dict | None:
@@ -229,8 +249,7 @@ def run_turn(role: roles.Role, room: str, roster: list[str], trigger: str,
 
     last_seen = new[-1].id
     prompt = build_prompt(room, new)
-    session_file = config.DATA_DIR / f"session_{role.name}.txt"
-    sid_saved = session_file.read_text(encoding="utf-8").strip() if session_file.is_file() else ""
+    sid_saved = _load_sid(room, role.name)
     # 生效配置在这里解析一次（角色 → 系统 → 兜底），整轮只用这一份，别中途各拼各的
     llm = settings.effective_llm(role)
     # 失败文本的脱敏名单必须含**生效**的那两把：角色留空时密钥来自系统级（只存在库里），
@@ -312,7 +331,7 @@ def run_turn(role: roles.Role, room: str, roster: list[str], trigger: str,
 
     sid = data.get("session_id") or sid_saved
     if sid:
-        session_file.write_text(sid, encoding="utf-8")
+        _session_file(room, role.name).write_text(sid, encoding="utf-8")
     reply = (data.get("result") or "").strip()
     cost = float(data.get("total_cost_usd") or 0)
     bus.set_cursor(room, role.name, last_seen)

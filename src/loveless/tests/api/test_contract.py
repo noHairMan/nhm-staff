@@ -75,7 +75,9 @@ def t_api_messages_payload_is_typed() -> None:
 
 
 def t_api_say_reports_mentions() -> None:
+    from loveless.services import groups
     roles.save(_role(name="dev"))
+    groups.create(config.ROOM, members=["dev"])       # 点名过滤只认本组合成员
     c = _client()
     r = c.post("/api/say", json={"text": "@dev 看一下", "sender": "管理员"})
     assert r.status_code == 200 and r.json()["mentions"] == ["dev"], r.text
@@ -118,6 +120,8 @@ def t_api_role_write_validation_lives_in_pydantic() -> None:
     assert c.put("/api/roles/bad name", json={"prompt": "x"}).json()["detail"] == "角色名只能用中英文/数字/-/_"
     assert c.put("/api/roles/dev", json={}).json()["detail"] == "prompt 不能为空"
     assert _row_count(models.RoleRow) == 0, "校验没过也别把半套配置写进库"
+    from loveless.services import groups
+    groups.create(config.ROOM, members=["dev"])       # 播报发到收编角色的组合
     ok = c.put("/api/roles/dev", json={"prompt": "写代码", "wake_on": "*"})
     assert ok.status_code == 200 and ok.json() == {"ok": True, "name": "dev"}, ok.text
     assert roles.get("dev").is_leader is True
@@ -127,15 +131,19 @@ def t_api_role_write_validation_lives_in_pydantic() -> None:
 
 
 def t_api_delete_and_wake() -> None:
+    from loveless.services import groups
     roles.save(_role(name="dev"))
+    groups.create(config.ROOM, members=["dev"])
     c = _client()
     assert c.delete("/api/roles/qa").status_code == 404
     assert c.delete("/api/roles/bad name").json()["detail"] == "角色名非法"
     r = c.delete("/api/roles/dev")
     assert r.json() == {"ok": True, "name": "dev"}, r.text
     assert roles.list_names() == []
+    assert groups.members_of(config.ROOM) == [], "删掉的角色不该再挂在组合里"
     assert c.post("/api/wake").json()["targets"] == [], "没角色也要照发，别报错"
     roles.save(_role(name="leader"))
+    groups.update(config.ROOM, {"members": ["leader"]})
     assert c.post("/api/wake?name=nobody").status_code == 404
     w = c.post("/api/wake", params={"name": "leader", "note": "汇报进展"})
     assert w.json()["targets"] == ["leader"] and sorted(w.json()) == ["id", "ok", "targets"]
@@ -145,7 +153,9 @@ def t_api_delete_and_wake() -> None:
 
 
 def t_api_status_is_flat_and_typed() -> None:
+    from loveless.services import groups
     roles.save(_role(name="dev"))
+    groups.create(config.ROOM, members=["dev"])       # 状态页按组合看成员
     bus.post_human("干活", mentions=["dev"])
     bus.set_member_state(config.ROOM, "dev", "running", "管理员发言")
     bus.turn_start(config.ROOM, "dev", "管理员发言")
@@ -206,7 +216,11 @@ def t_every_api_endpoint_declares_a_response_model() -> None:
             ("PUT", "/api/llm-profiles/{pid}"): schemas.LLMProfilePublic,
             ("DELETE", "/api/llm-profiles/{pid}"): schemas.Ok,
             ("POST", "/api/llm-profiles/{pid}/default"): schemas.LLMProfilePublic,
-            ("POST", "/api/llm-profiles/{pid}/probe"): schemas.ProbeResult}
+            ("POST", "/api/llm-profiles/{pid}/probe"): schemas.ProbeResult,
+            ("GET", "/api/groups"): schemas.GroupsResponse,
+            ("POST", "/api/groups"): schemas.GroupNameResponse,
+            ("PUT", "/api/groups/{name}"): schemas.GroupNameResponse,
+            ("DELETE", "/api/groups/{name}"): schemas.GroupNameResponse}
     app = api_mod.create_app()
     got = {}
     for r in app.routes:
@@ -248,7 +262,11 @@ def t_api_response_models_are_exact() -> None:
             ("PUT", "/api/llm-profiles/{pid}"): schemas.LLMProfilePublic,
             ("DELETE", "/api/llm-profiles/{pid}"): schemas.Ok,
             ("POST", "/api/llm-profiles/{pid}/default"): schemas.LLMProfilePublic,
-            ("POST", "/api/llm-profiles/{pid}/probe"): schemas.ProbeResult}
+            ("POST", "/api/llm-profiles/{pid}/probe"): schemas.ProbeResult,
+            ("GET", "/api/groups"): schemas.GroupsResponse,
+            ("POST", "/api/groups"): schemas.GroupNameResponse,
+            ("PUT", "/api/groups/{name}"): schemas.GroupNameResponse,
+            ("DELETE", "/api/groups/{name}"): schemas.GroupNameResponse}
     app = api_mod.create_app()
     got = {}
     for r in app.routes:

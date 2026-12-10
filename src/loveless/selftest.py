@@ -40,7 +40,7 @@ def _collect() -> list[tuple[str, object]]:
                 found[name] = obj
                 owner[name] = m.name
     names = sorted(found)
-    assert len(names) >= 104, f"用例数下限 104，实际只有 {len(names)}——测试树在静默缩水"
+    assert len(names) >= 112, f"用例数下限 112，实际只有 {len(names)}——测试树在静默缩水"
     extra = sorted(set(names) - set(PINNED_TEST_NAMES))
     missing = sorted(set(PINNED_TEST_NAMES) - set(names))
     assert not extra and not missing, \

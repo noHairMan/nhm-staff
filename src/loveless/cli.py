@@ -6,9 +6,10 @@
     uv run loveless api                    # 只跑 FastAPI（前端连它）
     uv run loveless dev                    # 同时起 API + 前端 vite（带 --reload）
     uv run loveless start                  # 只跑调度器（群聊大脑）
-    uv run loveless say "任务内容"          # 以管理员身份往群里发一条
-    uv run loveless tail                   # 打印最近群聊
+    uv run loveless say "任务内容"          # 以管理员身份往群里发一条（--room 选组合）
+    uv run loveless tail                   # 打印最近群聊（--room 选组合）
     uv run loveless roles / add / rm       # 角色包管理（存在 SQLite 的 roles 表里）
+    uv run loveless groups / group-add / group-rm   # 组合管理（组合=房间+成员名单）
     uv run loveless probe dev              # 连通性测试：网关/密钥/模型能不能打通（一次 ping）
     uv run loveless roles-import/export    # yaml 只是备份格式（显式路径）
 
@@ -32,7 +33,7 @@ import click
 
 from . import config
 from .runtime import worker
-from .services import profiles as settings, protocol, roles, room as bus, seed
+from .services import groups, profiles as settings, protocol, roles, room as bus, seed
 
 HELP_OPTION_NAMES = {"help_option_names": ["-h", "--help"]}
 
@@ -146,10 +147,10 @@ def up(no_front: bool) -> None:
     stop = threading.Event()
 
     from .runtime import supervisor
-    sup = supervisor.Supervisor()
-    th = threading.Thread(target=sup.run, daemon=True, name="supervisor")
+    fleet = supervisor.Fleet()
+    th = threading.Thread(target=fleet.run, daemon=True, name="supervisor")
     th.start()
-    click.echo("✓ 调度器已启动（心跳/接力/补跑工作中）")
+    click.echo("✓ 调度器已启动（每个组合一个调度线程，心跳/接力/补跑工作中）")
 
     import uvicorn
 
@@ -165,7 +166,7 @@ def up(no_front: bool) -> None:
         else:
             click.echo(f"✗ FastAPI 绑不上 {config.HOST}:{config.PORT}"
                        f"——多半已有一个 loveless 在跑：先停旧的，或换 LOVELESS_PORT 再起", err=True)
-        sup.shutdown()
+        fleet.shutdown()
         raise SystemExit(1)
     click.echo(f"✓ FastAPI: http://{config.HOST}:{config.PORT}  (接口文档 /api/docs)")
 
@@ -192,7 +193,7 @@ def up(no_front: bool) -> None:
     finally:
         # 停调度器 + 杀在场 claude 子进程 + 取消排队轮次，全程不等待——
         # 在场轮次因子进程被杀瞬间收尾（消息未丢，重启自动补跑）。
-        sup.shutdown()
+        fleet.shutdown()
         server.should_exit = True
         for p in procs:
             worker.kill_tree(p)        # vite 会拉 esbuild 孙进程，terminate 只杀一层
@@ -267,23 +268,30 @@ def dev(with_api: bool, reload: bool, no_front: bool, host: str) -> None:
 
 @cli.command(context_settings=HELP_OPTION_NAMES)
 @click.argument("text", nargs=-1, required=True)
-def say(text: tuple[str, ...]) -> None:
+@click.option("--room", default=None, help="发到哪个组合（缺省 = 默认组合）")
+def say(text: tuple[str, ...], room: str | None) -> None:
     """以管理员身份发一条群消息。"""
     config.ensure_dirs()
     body = " ".join(text).strip()
     if not body:
         click.echo("说点什么呢。", err=True)
         raise SystemExit(2)
-    mentioned = protocol.extract_mentions(body, roles.list_names())
-    bus.post_human(body, mentions=mentioned)
-    click.echo(f"已发送（点名：{', '.join(mentioned) or '无 → 值班角色接手'}）")
+    r = groups.default_room() if not room else room
+    if groups.list_names() and not groups.exists(r):
+        click.echo(f"没有名为 {r} 的组合；现有：{' / '.join(groups.list_names())}", err=True)
+        raise SystemExit(2)
+    mentioned = protocol.extract_mentions(body, groups.effective_roster(r))
+    bus.post_human(body, sender=None, room=r, mentions=mentioned)
+    click.echo(f"已发送到 {r}（点名：{', '.join(mentioned) or '无 → 值班角色接手'}）")
 
 
 @cli.command(context_settings=HELP_OPTION_NAMES)
 @click.option("-n", "--lines", type=int, default=20, show_default=True, help="打印最近几条")
-def tail(lines: int) -> None:
+@click.option("--room", default=None, help="看哪个组合（缺省 = 默认组合）")
+def tail(lines: int, room: str | None) -> None:
     """查看最近群聊。"""
-    for m in bus.history(config.ROOM, limit=lines):
+    r = groups.default_room() if not room else room
+    for m in bus.history(r, limit=lines):
         tag = {"sys": " ·sys", "error": " ·ERR"}.get(m.kind, "")
         click.echo(f"[{m.ts[11:19]}] {m.sender}{tag}: {m.body}")
 
@@ -424,15 +432,69 @@ def add(name: str, prompt: str | None, prompt_file: str | None, goal: str | None
 @click.argument("name")
 @click.option("--yes", "-y", is_flag=True, help="不询问直接删")
 def rm(name: str, yes: bool) -> None:
-    """删除角色（从 roles 表删，不动群聊历史）。"""
+    """删除角色（从 roles 表删，同时摘掉各组合里的引用，不动群聊历史）。"""
     if not yes and not click.confirm(f"删除角色 {name}？", default=False):
         click.echo("已取消。")
         return
+    rooms = groups.rooms_of_role(name)          # 先记下它身在哪些组合，删完逐间播报
     if not roles.delete(name):
         click.echo(f"roles 表里没有 {name}", err=True)
         raise SystemExit(2)
-    bus.post(config.ROOM, config.SYSTEM_SENDER, f"角色已移除：{name}", "sys", {"role": name})
-    click.echo(f"已删除 {name}")
+    groups.remove_role_everywhere(name)
+    for room in rooms:
+        bus.post(room, config.SYSTEM_SENDER, f"角色已移除：{name}", "sys", {"role": name})
+    click.echo(f"已删除 {name}" + (f"（已从 {len(rooms)} 个组合摘除引用）" if rooms else ""))
+
+
+# ---------------------------------------------------------------- 组合管理
+
+
+@cli.command(context_settings=HELP_OPTION_NAMES)
+def groups_cmd() -> None:
+    """列出组合（库里的 groups 表）与各自的成员名单。"""
+    gs = groups.list_all()
+    if not gs:
+        click.echo("（还没有组合。首启会自动建默认组合；也可以 `uv run loveless group-add <名字>`）")
+        return
+    for g in gs:
+        click.echo(f"- {g.name}: 成员 {', '.join(g.members) or '（空）'}"
+                   + (f"  # {g.note}" if g.note else ""))
+
+
+# `groups` 与本模块的 groups 服务同名，函数用 groups_cmd，命令名照旧。
+cli.add_command(groups_cmd, "groups")
+
+
+@cli.command("group-add", context_settings=HELP_OPTION_NAMES)
+@click.argument("name")
+@click.option("--members", default="", help="逗号分隔的角色名（可多次调整；角色须已在 roles 表）")
+@click.option("--note", default="", help="组合说明")
+def group_add(name: str, members: str, note: str) -> None:
+    """新建组合（已存在则覆盖成员/说明）。组合名即房间名，建好后不可改。"""
+    names = [m.strip() for m in members.split(",") if m.strip()]
+    unknown = [m for m in names if not roles.load(m)]
+    if unknown:
+        click.echo(f"这些角色还不存在，先 `loveless add`：{' / '.join(unknown)}", err=True)
+        raise SystemExit(2)
+    if groups.exists(name):
+        g = groups.update(name, {"members": names, "note": note or None})
+    else:
+        g = groups.create(name, members=names, note=note)
+    click.echo(f"已保存组合 {g.name}（成员 {len(g.members)} 个）")
+
+
+@cli.command("group-rm", context_settings=HELP_OPTION_NAMES)
+@click.argument("name")
+@click.option("--yes", "-y", is_flag=True, help="不询问直接删")
+def group_rm(name: str, yes: bool) -> None:
+    """删除组合（群聊历史按房间留档，不删消息）。"""
+    if not yes and not click.confirm(f"删除组合 {name}？（群聊记录保留在库里）", default=False):
+        click.echo("已取消。")
+        return
+    if not groups.delete(name):
+        click.echo(f"没有名为 {name} 的组合", err=True)
+        raise SystemExit(2)
+    click.echo(f"已删除组合 {name}")
 
 
 @cli.command(context_settings=HELP_OPTION_NAMES)
