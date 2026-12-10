@@ -63,7 +63,7 @@ def t_sse_stream_advances_without_repeating() -> None:
     with c.stream("GET", "/api/stream") as r:
         it = r.iter_lines()
         event = ""
-        m1 = bus.post(config.ROOM, "老板", "SSE 第一条", "msg", {"human": True})
+        m1 = bus.post(config.ROOM, "管理员", "SSE 第一条", "msg", {"human": True})
         m2 = bus.post(config.ROOM, "dev", "SSE 第二条", "msg", {"chain": 1})
         for _ in range(200):
             line = next(it, None)

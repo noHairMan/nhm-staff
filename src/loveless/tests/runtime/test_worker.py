@@ -59,9 +59,9 @@ from loveless.tests.harness import (
 def t_system_prompt_injects_memory_only_when_on() -> None:
     from loveless.services import memory
     from loveless.runtime import worker
-    memory.save("dev", [{"content": "老板讨厌半成品", "ts": "t", "source": "turn:1"}])
+    memory.save("dev", [{"content": "管理员讨厌半成品", "ts": "t", "source": "turn:1"}])
     on = worker.system_prompt(_role(memory="on"), ["dev", "leader"])
-    assert "## 你的长期记忆（跨 session 的重要信息，优先参考）\n- 老板讨厌半成品" in on, on[-400:]
+    assert "## 你的长期记忆（跨 session 的重要信息，优先参考）\n- 管理员讨厌半成品" in on, on[-400:]
     off = worker.system_prompt(_role(memory=""), ["dev", "leader"])
     assert "长期记忆" not in off, "没开记忆的角色也被注入了"
 
@@ -83,10 +83,10 @@ def t_save_memories_gated_and_counted() -> None:
     """run_turn 里那段「回复 → 🧠 → 落库」的门控与计数（拆出来才测得到，不起子进程）。"""
     from loveless.services import memory
     from loveless.runtime import worker
-    reply = "本轮验收通过。\n🧠 交付必须先跑自测\n🧠 老板不要半成品\n其余照旧"
+    reply = "本轮验收通过。\n🧠 交付必须先跑自测\n🧠 管理员不要半成品\n其余照旧"
     on = _role(name="dev", memory="on")
     assert worker.save_memories(on, reply, "t1") == 2
-    assert [m["content"] for m in memory.load("dev")] == ["交付必须先跑自测", "老板不要半成品"], \
+    assert [m["content"] for m in memory.load("dev")] == ["交付必须先跑自测", "管理员不要半成品"], \
         memory.load("dev")
     assert [m["source"] for m in memory.load("dev")] == ["turn:t1", "turn:t1"], memory.load("dev")
     # 重派后同一句话再回一遍：条数不涨，来源刷成最新一轮
@@ -109,9 +109,9 @@ def t_build_prompt_lists_only_new_messages() -> None:
         def __init__(self, sender, body):
             self.sender, self.body = sender, body
 
-    got = worker.build_prompt("main", [Msg("老板", "先做竖切"), Msg("leader", "@dev 接")])
+    got = worker.build_prompt("main", [Msg("管理员", "先做竖切"), Msg("leader", "@dev 接")])
     assert got.splitlines()[0] == "[群聊 main] 自你上次发言后的新消息：", got
-    assert "- 老板：先做竖切" in got and "- leader：@dev 接" in got, got
+    assert "- 管理员：先做竖切" in got and "- leader：@dev 接" in got, got
     assert got.endswith("请按协议回复（需要时用 @角色名 交接；无话可说回 NOOP）。"), got
 
 
@@ -129,7 +129,7 @@ def t_run_turn_advances_cursor_only_on_success() -> None:
         ok = _fake_proc({"type": "result", "result": "收到，@qa 接手", "session_id": "sid-9",
                          "total_cost_usd": 0.5})
         with _stub(worker, "_run_claude", lambda *a, **k: ok):
-            res = worker.run_turn(roles.get("dev"), config.ROOM, ["dev", "qa"], "老板发言")
+            res = worker.run_turn(roles.get("dev"), config.ROOM, ["dev", "qa"], "管理员发言")
     assert res["state"] == "done" and res["reply"] == "收到，@qa 接手", res
     assert res["mentions"] == ["qa"] and res["session_id"] == "sid-9"
     assert bus.get_cursor(config.ROOM, "dev") == m1.id, "成功后水位没推进，下一轮会重复烧钱"
@@ -147,7 +147,7 @@ def t_run_turn_advances_cursor_only_on_success() -> None:
     with _no_throttle():
         res2 = None
         with _stub(worker, "_run_claude", lambda *a, **k: bad):
-            res2 = worker.run_turn(roles.get("dev"), config.ROOM, ["dev", "qa"], "老板发言")
+            res2 = worker.run_turn(roles.get("dev"), config.ROOM, ["dev", "qa"], "管理员发言")
     assert res2["state"] == "failed" and "429" in res2["error"], res2
     assert bus.get_cursor(config.ROOM, "dev") is None, "失败也把水位推进了，这条消息就再也读不到了"
     assert bus.since(config.ROOM, None)[-1].kind == "error", "失败要在群里看得见"
@@ -163,7 +163,7 @@ def t_run_turn_without_new_messages_is_free() -> None:
     bus.set_cursor(config.ROOM, "dev", bus.last_id(config.ROOM))
     calls = []
     with _stub(worker, "_run_claude", lambda *a, **k: calls.append(1) or _fake_proc()):
-        res = worker.run_turn(roles.get("dev"), config.ROOM, ["dev"], "老板发言")
+        res = worker.run_turn(roles.get("dev"), config.ROOM, ["dev"], "管理员发言")
     assert res["state"] == "idle" and calls == [], (res, calls)
     assert bus.running_turns() == []
 
@@ -188,7 +188,7 @@ def t_request_stop_aborts_turn_without_broadcast() -> None:
     try:
         with _no_throttle(), _stub(config, "RETRIES", 3), \
              _stub(worker, "_run_claude", lambda *a, **k: calls.append(1) or bad):
-            res = worker.run_turn(roles.get("dev"), config.ROOM, ["dev"], "老板发言")
+            res = worker.run_turn(roles.get("dev"), config.ROOM, ["dev"], "管理员发言")
         assert calls == [], calls
         assert res["state"] == "failed" and "进程退出" in res["error"], res
 
@@ -204,7 +204,7 @@ def t_request_stop_aborts_turn_without_broadcast() -> None:
 
         with _no_throttle(), _stub(config, "RETRIES", 3), \
              _stub(worker, "_run_claude", _killed_midway):
-            res2 = worker.run_turn(roles.get("dev"), config.ROOM, ["dev"], "老板发言")
+            res2 = worker.run_turn(roles.get("dev"), config.ROOM, ["dev"], "管理员发言")
         assert calls == [1], calls
         assert res2["state"] == "failed", res2
 
@@ -219,7 +219,7 @@ def t_request_stop_aborts_turn_without_broadcast() -> None:
         with _no_throttle(), _stub(config, "RETRIES", 3), \
              _stub(worker, "_wait_slot", _stop_while_parked), \
              _stub(worker, "_run_claude", lambda *a, **k: calls.append(1) or bad):
-            res3 = worker.run_turn(roles.get("dev"), config.ROOM, ["dev"], "老板发言")
+            res3 = worker.run_turn(roles.get("dev"), config.ROOM, ["dev"], "管理员发言")
         assert calls == [], calls
         assert res3["state"] == "failed" and "进程退出" in res3["error"], res3
     finally:

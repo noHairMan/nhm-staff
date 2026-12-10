@@ -63,7 +63,7 @@ def say(body: SayBody) -> SayResponse:
 
 @router.post("/api/wake", response_model=WakeResponse)
 def wake(name: str | None = None, note: str = "") -> WakeResponse:
-    """手动点名：以老板身份发一条消息，名单直接写进 meta，调度器照单唤醒。"""
+    """手动点名：以管理员身份发一条消息，名单直接写进 meta，调度器照单唤醒。"""
     roster = roles.list_names()
     if name and name not in roster:
         raise HTTPException(404, "no such role")

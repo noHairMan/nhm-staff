@@ -71,9 +71,9 @@ ROOM = setting("ROOM", "main")
 PORT = int(setting("PORT", "8765"))
 HOST = setting("HOST", "127.0.0.1")
 
-# 群里的两个特殊身份：路由规则靠 sender 判定（supervisor 用「老板」重置接力链），
+# 群里的两个特殊身份：路由规则靠 sender 判定（supervisor 用「管理员」重置接力链），
 # 改名只要动这两行，不必全仓扫字面量。
-HUMAN_SENDER = setting("HUMAN_SENDER", "老板")
+HUMAN_SENDER = setting("HUMAN_SENDER", "管理员")
 SYSTEM_SENDER = setting("SYSTEM_SENDER", "系统")
 
 # 前端 dev server 端口与允许跨域的来源：CORS 与 CLI 提示共用，LOVELESS_PORT 一改不再静默失效。
@@ -102,7 +102,7 @@ MAX_CONCURRENCY = int(setting("CONCURRENCY", "1"))
 TURN_TIMEOUT = float(setting("TURN_TIMEOUT", "1800"))
 # 一次人类发言允许触发的员工接力层数，防止互相 @ 无限循环。
 MAX_CHAIN = int(setting("MAX_CHAIN", "6"))
-# >0 时，leader 每 N 分钟被唤醒自查一次（24/7 自主性的心跳）。
+# >0 时，值班角色每 N 分钟被唤醒自查一次（24/7 自主性的心跳）。
 HEARTBEAT_MIN = float(setting("HEARTBEAT_MIN", "0"))
 # 模型名没有任何写死的预设（写死的都失效过）：角色 → 配置 → 全留空时不给 claude 注入
 # --model，由它自己已有的配置决定上游；要兜底就显式设 LOVELESS_DEFAULT_MODEL。

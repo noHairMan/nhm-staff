@@ -28,7 +28,7 @@ class RoleBase(_Model):
     mcp_config: str = ""                 # 相对仓库根
     plugin_dirs: list[str] = Field(default_factory=list)
     auto_start: bool = True
-    wake_on: str = DEFAULT_WAKE_ON       # "@me" | "*"（任何新消息都醒，适合 leader）| "off"
+    wake_on: str = DEFAULT_WAKE_ON       # "@me" | "*"（任何新消息都醒，适合值班角色）| "off"
     max_turns: int = 0                   # >0 传给 --max-turns，限制单轮工具调用轮数
     memory: str = ""                     # 长期记忆：字符串 "on" 才算开（别改成 bool，前端按串判）
     base_url: str = ""                   # → ANTHROPIC_BASE_URL；留空 = 不覆盖上游

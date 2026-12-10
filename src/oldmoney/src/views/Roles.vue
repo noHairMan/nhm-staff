@@ -690,7 +690,7 @@ onBeforeUnmount(() => {
           <h4>
             <span class="avatar">{{ r.name.slice(0, 1) }}</span>
             <span class="ellip" :title="r.name">{{ r.name }}</span>
-            <span v-if="r.wake_on === '*'" class="chip gold">组长</span>
+            <span v-if="r.wake_on === '*'" class="chip gold">值班</span>
             <span class="spacer" />
             <button class="btn sec mini" @click="open(r)">编辑</button>
             <button class="btn danger mini" :class="{ arm: armRole === r.name }" @click="del(r)">
@@ -842,7 +842,7 @@ onBeforeUnmount(() => {
             <label>唤醒条件</label>
             <select v-model="editing.wake_on">
               <option value="@me">被 @ 才醒</option>
-              <option value="*">所有消息都看（组长）</option>
+              <option value="*">所有消息都看（值班）</option>
               <option value="off">不自动醒</option>
             </select>
           </div>
@@ -970,7 +970,7 @@ onBeforeUnmount(() => {
   line-height: 1.4;
   min-width: 0;
 }
-/* 「默认 / 组长」徽标：全站唯一品牌色（黄铜）只留给身份与注意力标识 */
+/* 「默认 / 值班」徽标：全站唯一品牌色（黄铜）只留给身份与注意力标识 */
 .chip.gold {
   color: var(--brand);
   background: rgba(217, 164, 65, .1);

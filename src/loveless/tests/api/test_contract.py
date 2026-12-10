@@ -77,7 +77,7 @@ def t_api_messages_payload_is_typed() -> None:
 def t_api_say_reports_mentions() -> None:
     roles.save(_role(name="dev"))
     c = _client()
-    r = c.post("/api/say", json={"text": "@dev 看一下", "sender": "老板"})
+    r = c.post("/api/say", json={"text": "@dev 看一下", "sender": "管理员"})
     assert r.status_code == 200 and r.json()["mentions"] == ["dev"], r.text
     assert sorted(r.json()) == ["id", "mentions", "ok"], sorted(r.json())
     assert c.post("/api/say", json={"text": "   "}).json()["detail"] == "empty"
@@ -147,8 +147,8 @@ def t_api_delete_and_wake() -> None:
 def t_api_status_is_flat_and_typed() -> None:
     roles.save(_role(name="dev"))
     bus.post_human("干活", mentions=["dev"])
-    bus.set_member_state(config.ROOM, "dev", "running", "老板发言")
-    bus.turn_start(config.ROOM, "dev", "老板发言")
+    bus.set_member_state(config.ROOM, "dev", "running", "管理员发言")
+    bus.turn_start(config.ROOM, "dev", "管理员发言")
     c = _client()
     s = c.get("/api/status").json()
     assert sorted(s) == ["concurrency", "heartbeat_min", "latest_seq", "max_chain", "members",
@@ -164,7 +164,7 @@ def t_api_status_is_flat_and_typed() -> None:
     bus.beat()
     s2 = c.get("/api/status").json()
     assert s2["supervisor_live"] is True and s2["members"][0]["status"] == "working"
-    assert s2["members"][0]["detail"] == "老板发言"
+    assert s2["members"][0]["detail"] == "管理员发言"
 
 
 

@@ -1,7 +1,7 @@
 # nhm-staff
 
 24/7 自主工作的「AI 员工」群聊平台。不自研 agent loop——每个员工直接驱动现成的 `claude` CLI；
-员工之间在群聊里交接进展，老板随时插话纠偏。
+员工之间在群聊里交接进展，管理员随时介入纠偏。
 
 > **内部代号**：后端 Python 包 `loveless`，前端工程 `oldmoney`，源码统一放在 `src/` 下。
 > 仓库对外仍叫 nhm-staff。
@@ -83,8 +83,8 @@ cd src/oldmoney && npm run dev    # 前端：http://localhost:5173
 
 - **员工不常驻**：一条唤醒起一次 CLI 进程，靠 `--resume <session_id>` 续记忆（水位存在 `.loveless/session_*.txt`）。
   崩了重启不丢上下文，天然适合 24/7 与容器部署。
-- **唤醒规则**：老板发言 → 被 @ 的人醒，没人 @ 就交给组长（`wake_on: "*"`）；员工发言 → 只有被他 @ 到的人醒；
-  接力超过 `LOVELESS_MAX_CHAIN` 层自动熔断，等老板再发话。
+- **唤醒规则**：管理员发言 → 被 @ 的角色醒，没人 @ 就交给值班角色（`wake_on: "*"`）；员工发言 → 只有被 @ 到的角色醒；
+  接力超过 `LOVELESS_MAX_CHAIN` 层自动熔断，等管理员再次发言。
 - **失败不丢消息**：429 一类的失败不推进已读水位，播报一句后由调度器按退避（读 429 里的 `retry in Ns`）补跑。
   `sys`/`error` 播报不触发唤醒——否则「失败→播报→又唤醒」会烧穿配额。
 - **角色即配置，且存在库里**：角色的全部信息在 SQLite 的 `roles` 表（`.loveless/bus.sqlite3`），
@@ -93,7 +93,7 @@ cd src/oldmoney && npm run dev    # 前端：http://localhost:5173
 - **每个角色一套上游**：`base_url` / `auth_token` / `api_key` 三个字段，起 CLI 子进程时覆盖成
   `ANTHROPIC_BASE_URL` / `ANTHROPIC_AUTH_TOKEN` / `ANTHROPIC_API_KEY`；留空就是**不覆盖**，
   由 `claude` 按它自己的配置（环境里已有的 `ANTHROPIC_*` 或本机登录态）走。
-  所以「组长走便宜网关、开发走配额宽的网关」是配置问题，不用改代码。
+  所以「不同角色走不同网关」是配置问题，不用改代码。
   密钥只进库、不进导出文件、不进接口响应（读接口只回 `*_set` 与尾 4 位）；`.loveless/` 已在 `.gitignore` 里。
 - **大模型配置有两级**：系统级是 `llm_profiles` 表里的多条具名配置（前端「角色包」页顶上的
   「大模型配置」卡片，或 `/api/llm-profiles` 一组接口维护），恰有一条 `is_default`——库里
@@ -168,7 +168,7 @@ queue_state）再按当前模型重建，并把新版本号记进 `meta`。
 | `LOVELESS_CONCURRENCY` | 1 | 同时思考的员工数。上游按模型配额限流，串行最稳 |
 | `LOVELESS_TURN_TIMEOUT` | 1800 | 单轮墙钟上限（秒） |
 | `LOVELESS_MAX_CHAIN` | 6 | 人类一次发言允许的接力层数 |
-| `LOVELESS_HEARTBEAT_MIN` | 0 | >0 时组长每隔 N 分钟被唤醒自查（心跳） |
+| `LOVELESS_HEARTBEAT_MIN` | 0 | >0 时值班角色每隔 N 分钟被唤醒自查（心跳） |
 | `LOVELESS_RETRY_COOLDOWN` | 120 | 彻底失败后的补跑间隔（有 429 提示时以提示为准） |
 | `LOVELESS_DATA_DIR` | .loveless | SQLite（含角色表与密钥）与会话水位 |
 | `LOVELESS_DEFAULT_MODEL` / `LOVELESS_DEFAULT_EFFORT` | 空 / medium | 最终兜底：角色和所选大模型配置都没填 `effort` 时才用；模型全留空则不给 claude 注入 `--model`，由它自己的配置决定（不设写死的模型名，模型一律手动输入） |

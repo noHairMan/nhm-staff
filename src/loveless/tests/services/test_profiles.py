@@ -388,7 +388,7 @@ def t_worker_failure_masks_effective_secrets() -> None:
     from loveless.runtime import worker
     settings.create({"name": "网关", "base_url": "https://sysgw.test", "auth_token": FAKE_TOKEN})
     roles.save(_role(name="dev", model="", effort=""))        # 密钥留空 = 跟随配置
-    bus.post(config.ROOM, "老板", "开工", "msg", {"human": True})
+    bus.post(config.ROOM, "管理员", "开工", "msg", {"human": True})
     err_body = json.dumps({"type": "result", "is_error": True, "session_id": "s1",
                            "result": f"upstream rejected credential {FAKE_TOKEN}"})
     proc = subprocess.CompletedProcess(args=[], returncode=0, stdout=err_body, stderr="")

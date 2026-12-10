@@ -59,16 +59,16 @@ from loveless.tests.harness import (
 def t_append_dedupes_same_content() -> None:
     from loveless.services import memory
     memory.save("dev", [])
-    assert memory.append("dev", "  老板偏好：一次只派一件事\n", source="turn:1") is True
-    memory.append("dev", "老板偏好：一次只派一件事", source="turn:2")   # 只差首尾空白 → 同一条
+    assert memory.append("dev", "  管理员偏好：一次只派一件事\n", source="turn:1") is True
+    memory.append("dev", "管理员偏好：一次只派一件事", source="turn:2")   # 只差首尾空白 → 同一条
     got = memory.load("dev")
     assert len(got) == 1, f"去重失败，存了 {len(got)} 条"
-    assert got[0]["content"] == "老板偏好：一次只派一件事", repr(got[0]["content"])
+    assert got[0]["content"] == "管理员偏好：一次只派一件事", repr(got[0]["content"])
     assert got[0]["source"] == "turn:2", got[0]["source"]          # 新副本顶掉旧的
     memory.append("dev", "Daily 交付要先跑自测")
     memory.append("dev", "DAILY 交付要先跑自测")                    # 只差大小写 → 同一条
     assert [m["content"] for m in memory.load("dev")] == [
-        "老板偏好：一次只派一件事", "Daily 交付要先跑自测"], memory.load("dev")
+        "管理员偏好：一次只派一件事", "Daily 交付要先跑自测"], memory.load("dev")
 
 
 
@@ -200,8 +200,8 @@ def t_concurrent_append_loses_nothing() -> None:
 
 def t_extract_marker_lines() -> None:
     from loveless.services import memory
-    reply = "任务已验收。\n🧠 老板讨厌半成品\n  🧠dev 的产物要先跑自测\n下一轮交给 @tester"
-    assert memory.extract_from_reply(reply) == ["老板讨厌半成品", "dev 的产物要先跑自测"], \
+    reply = "任务已验收。\n🧠 管理员讨厌半成品\n  🧠dev 的产物要先跑自测\n下一轮交给 @tester"
+    assert memory.extract_from_reply(reply) == ["管理员讨厌半成品", "dev 的产物要先跑自测"], \
         memory.extract_from_reply(reply)
     assert memory.extract_from_reply("NOOP") == []
     assert memory.extract_from_reply("") == []

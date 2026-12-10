@@ -6,7 +6,7 @@
     uv run loveless api                    # 只跑 FastAPI（前端连它）
     uv run loveless dev                    # 同时起 API + 前端 vite（带 --reload）
     uv run loveless start                  # 只跑调度器（群聊大脑）
-    uv run loveless say "任务内容"          # 以老板身份往群里发一条
+    uv run loveless say "任务内容"          # 以管理员身份往群里发一条
     uv run loveless tail                   # 打印最近群聊
     uv run loveless roles / add / rm       # 角色包管理（存在 SQLite 的 roles 表里）
     uv run loveless probe dev              # 连通性测试：网关/密钥/模型能不能打通（一次 ping）
@@ -124,7 +124,7 @@ def cli() -> None:
 
     \b
       uv run loveless up      一键起全部（调度器 + API + 前端）
-      uv run loveless say     以老板身份发一条群消息
+      uv run loveless say     以管理员身份发一条群消息
       uv run loveless tail    看最近群聊
       uv run loveless roles   看库里的角色包，add/rm 改，probe 验网关
     """
@@ -268,7 +268,7 @@ def dev(with_api: bool, reload: bool, no_front: bool, host: str) -> None:
 @cli.command(context_settings=HELP_OPTION_NAMES)
 @click.argument("text", nargs=-1, required=True)
 def say(text: tuple[str, ...]) -> None:
-    """以老板身份发一条群消息。"""
+    """以管理员身份发一条群消息。"""
     config.ensure_dirs()
     body = " ".join(text).strip()
     if not body:
@@ -276,7 +276,7 @@ def say(text: tuple[str, ...]) -> None:
         raise SystemExit(2)
     mentioned = protocol.extract_mentions(body, roles.list_names())
     bus.post_human(body, mentions=mentioned)
-    click.echo(f"已发送（点名：{', '.join(mentioned) or '无 → leader 接手'}）")
+    click.echo(f"已发送（点名：{', '.join(mentioned) or '无 → 值班角色接手'}）")
 
 
 @cli.command(context_settings=HELP_OPTION_NAMES)

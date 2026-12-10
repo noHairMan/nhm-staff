@@ -26,7 +26,7 @@ export const api = {
   say: (text: string) =>
     req<{ ok: boolean; id: string; mentions: string[] }>('/api/say', {
       method: 'POST',
-      body: JSON.stringify({ text, sender: '老板' }),
+      body: JSON.stringify({ text, sender: '管理员' }),
     }),
   status: () => req<Status & { ok: boolean }>('/api/status'),
   roles: () => req<{ ok: boolean; roles: Role[] }>('/api/roles'),

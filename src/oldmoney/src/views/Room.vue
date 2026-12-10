@@ -8,8 +8,8 @@ const props = defineProps<{ active?: boolean }>()
 // 空态引导去角色包页创建，App 壳负责切页签
 const emit = defineEmits<{ (e: 'goRoles'): void }>()
 
-// 与后端 config.HUMAN_SENDER 默认值一致：界面靠它区分老板发言与员工发言
-const HUMAN = '老板'
+// 与后端 config.HUMAN_SENDER 默认值一致：界面靠它区分管理员发言与员工发言
+const HUMAN = '管理员'
 
 const msgs = ref<Message[]>([])
 const draft = ref('')
@@ -59,7 +59,7 @@ function push(m: Message) {
   })
 }
 
-// 老板自己发言后强制回底：这是他主动的动作，无论之前翻到哪都跟着最新一条
+// 管理员自己发言后强制回底：这是其主动动作，无论之前翻到哪都跟着最新一条
 function forceBottom() {
   showJump.value = false
   requestAnimationFrame(() => {
@@ -339,13 +339,13 @@ function fileSize(n: number) {
       <!-- 上翻读历史时新消息不打扰，浮钮一键回底 -->
       <button v-if="showJump" class="jump" @click="jumpToBottom">↓ 回到底部</button>
 
-      <!-- 断线横幅：SSE 断了靠轮询兜底，但得让老板知道消息停更了 -->
+      <!-- 断线横幅：SSE 断了靠轮询兜底，但得让用户知道消息停更了 -->
       <div v-if="!live && msgs.length" class="banner">连接中断，正在每 4 秒重试…</div>
 
       <div class="composer">
         <textarea
           v-model="draft"
-          placeholder="以老板身份发言；用 @角色名 点名，不点名则交给组长。Enter 发送，Shift+Enter 换行"
+          placeholder="以管理员身份发言；用 @角色名 点名，不点名则交给值班角色。Enter 发送，Shift+Enter 换行"
           @keydown="onEnter"
         />
         <button class="btn sec" :disabled="sending" @click="say('请各位汇报当前进展、产出与阻塞。')">催进度</button>

@@ -58,7 +58,7 @@ from loveless.tests.harness import (
 
 def t_since_and_history_anchor_semantics() -> None:
     """锚点失效时两个函数的不对称是有意的：since 退回最近一页，history 给空页。"""
-    ids = [bus.post(config.ROOM, "老板", f"第{i}条").id for i in range(1, 4)]
+    ids = [bus.post(config.ROOM, "管理员", f"第{i}条").id for i in range(1, 4)]
     assert [m.seq for m in bus.since(config.ROOM, ids[1])] == [3]
     assert [m.seq for m in bus.since(config.ROOM, None, limit=2)] == [2, 3]
     assert [m.seq for m in bus.since(config.ROOM, "查无此id")] == [1, 2, 3]
@@ -72,13 +72,13 @@ def t_since_and_history_anchor_semantics() -> None:
 
 def t_cursor_watermark_counts_only_others() -> None:
     """未读只算别人的 msg，且算的是水位之后的——sys/error 播报不欠债。"""
-    m1 = bus.post(config.ROOM, "老板", "派活", "msg", {"human": True})
+    m1 = bus.post(config.ROOM, "管理员", "派活", "msg", {"human": True})
     bus.post(config.ROOM, "系统", "调度器上线", "sys")
     m2 = bus.post(config.ROOM, "dev", "收到", "msg")
-    bus.post(config.ROOM, "老板", "报错播报", "error")
+    bus.post(config.ROOM, "管理员", "报错播报", "error")
     assert bus.latest_seq(config.ROOM) == 4
     states = bus.read_states(config.ROOM, ["dev", "qa"])
-    assert states["dev"].unread == 1, states["dev"]          # 老板那句，不含自己那句
+    assert states["dev"].unread == 1, states["dev"]          # 管理员那句，不含自己那句
     assert states["dev"].has_cursor is False and states["dev"].read_seq == 0
     assert states["qa"].unread == 2, states["qa"]            # 两条 msg，播报不算
     assert states["dev"].last_spoke == m2.ts and states["qa"].last_spoke == ""
@@ -91,7 +91,7 @@ def t_cursor_watermark_counts_only_others() -> None:
 
 def t_turn_note_appends_then_turn_end_overwrites() -> None:
     """重试备注在 SQL 侧追加；收尾是整行覆盖——worker 的调用顺序就靠这个语义。"""
-    tid = bus.turn_start(config.ROOM, "dev", "老板发言")
+    tid = bus.turn_start(config.ROOM, "dev", "管理员发言")
     running = bus.running_turns()
     assert [t.id for t in running] == [tid] and running[0].ended_at == ""
     bus.turn_note(tid, "重试 1/2：429")
@@ -111,7 +111,7 @@ def t_turn_note_appends_then_turn_end_overwrites() -> None:
 
 
 def t_member_state_is_last_writer_wins() -> None:
-    bus.set_member_state(config.ROOM, "dev", "queued", "老板发言")
+    bus.set_member_state(config.ROOM, "dev", "queued", "管理员发言")
     assert bus.member_states(config.ROOM)["dev"].state == "queued"
     bus.set_member_state(config.ROOM, "dev", "running", "x" * 400)
     st = bus.member_states(config.ROOM)["dev"]
@@ -133,8 +133,8 @@ def t_supervisor_liveness_follows_the_beat() -> None:
 
 def t_queries_are_scoped_to_their_room() -> None:
     """每个带 room 参数的仓储都必须真的按房间过滤：跨房间串消息等于把两个群的上下文混喂。"""
-    bus.post(config.ROOM, "老板", "本房间", "msg", {"human": True})
-    bus.post("other", "老板", "隔壁房间", "msg", {"human": True})
+    bus.post(config.ROOM, "管理员", "本房间", "msg", {"human": True})
+    bus.post("other", "管理员", "隔壁房间", "msg", {"human": True})
     bus.set_cursor("other", "dev", bus.last_id("other"))
     assert [m.body for m in bus.history(config.ROOM, limit=10)] == ["本房间"]
     assert [m.body for m in bus.history("other", limit=10)] == ["隔壁房间"]
@@ -152,7 +152,7 @@ def t_queries_are_scoped_to_their_room() -> None:
 
 def t_reap_stale_turns_writes_the_full_row() -> None:
     """回收孤儿轮次要真的把 state / error / ended_at 都写上，光返回条数不算修好。"""
-    tid = bus.turn_start(config.ROOM, "dev", "老板发言")
+    tid = bus.turn_start(config.ROOM, "dev", "管理员发言")
     assert bus.reap_stale_turns() == 1
     with db.ro() as s:
         row = s.get(models.TurnRow, tid)

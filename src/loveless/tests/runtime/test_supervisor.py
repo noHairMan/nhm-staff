@@ -65,9 +65,9 @@ def t_supervisor_wakes_mentioned_then_breaks_the_chain() -> None:
     sup = supervisor.Supervisor()
     assert sup.dispatch() == 0                      # 没有比构造时更新的消息
 
-    bus.post(config.ROOM, "老板", "@dev 上", "msg", {"human": True, "mentions": ["dev"]})
+    bus.post(config.ROOM, "管理员", "@dev 上", "msg", {"human": True, "mentions": ["dev"]})
     assert sup.dispatch() == 1
-    assert _drain(sup) == [("dev", 1)], "老板点名应该只排 dev，chain 从 1 起"
+    assert _drain(sup) == [("dev", 1)], "管理员点名应该只排 dev，chain 从 1 起"
 
     # 员工发言：只有被 @ 到的 qa 醒，chain 加一层
     bus.post(config.ROOM, "dev", "@qa 你看下", "msg", {"chain": 1, "mentions": ["qa"]})
@@ -86,7 +86,7 @@ def t_supervisor_wakes_mentioned_then_breaks_the_chain() -> None:
     # 前面排过队的人还在 sup.queued 里，去重会吞掉新请求：换个干净的实例
     sup = supervisor.Supervisor()
     roles.save(_role(name="sleepy", wake_on="off"))
-    bus.post(config.ROOM, "老板", "@dev 正文也点了 @sleepy", "msg",
+    bus.post(config.ROOM, "管理员", "@dev 正文也点了 @sleepy", "msg",
              {"human": True, "mentions": ["dev"]})
     sup.dispatch()
     assert [w for w, _ in _drain(sup)] == ["dev"], "名单要以 meta 为准，off 的角色不能上岗"
@@ -94,7 +94,7 @@ def t_supervisor_wakes_mentioned_then_breaks_the_chain() -> None:
 
 
 def t_supervisor_leader_supervises_and_retry_backoff_is_parsed() -> None:
-    """wake_on='*' 的组长要盯每一条员工发言；429 提示的等待秒数要夹在 [20, 上限] 里。"""
+    """wake_on='*' 的值班角色要盯每一条员工发言；429 提示的等待秒数要夹在 [20, 上限] 里。"""
     from loveless.runtime import supervisor
 
     roles.save(_role(name="leader", wake_on="*"))

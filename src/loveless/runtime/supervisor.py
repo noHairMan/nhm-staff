@@ -4,9 +4,9 @@
 员工轮次丢线程池（真正的重活在 claude CLI 子进程里，本进程只是编排）。
 
 唤醒规则（防失控的核心）：
-- 老板/系统发言 → chain 归零，被 @ 的人醒；没人 @ 时由 wake_on='*' 的 leader 接手。
+- 管理员/系统发言 → chain 归零，被 @ 的人醒；没人 @ 时由 wake_on='*' 的值班角色接手。
 - 员工发言 → 只有被他 @ 到的人醒，chain+1；chain 超过 MAX_CHAIN 就熔断并播报。
-- 心跳（可选）→ 闲置超过 N 分钟唤醒 leader 自查进展。
+- 心跳（可选）→ 闲置超过 N 分钟唤醒值班角色自查进展。
 """
 
 from __future__ import annotations
@@ -91,7 +91,7 @@ class Supervisor:
                 if chain >= config.MAX_CHAIN:
                     bus.post(
                         self.room, config.SYSTEM_SENDER,
-                        f"接力已到 {config.MAX_CHAIN} 层上限，自动推进暂停；老板发话即可继续。",
+                        f"接力已到 {config.MAX_CHAIN} 层上限，自动推进已暂停；等待管理员发言即可继续。",
                         "sys", {"chain": 0},
                     )
                     continue
@@ -100,7 +100,7 @@ class Supervisor:
                         continue
                     if roles.wakeable(reg.get(w)):
                         self.enqueue(w, f"{m.sender} 点名", chain + 1)
-                # wake_on='*' 的角色（通常是 leader）监督每一条员工发言
+                # wake_on='*' 的角色（通常是值班角色）监督每一条员工发言
                 for w in leaders:
                     if w != m.sender:
                         self.enqueue(w, f"监督 {m.sender}", chain + 1)

@@ -12,7 +12,7 @@ const tab = ref<'room' | 'roles'>('room')
   <div class="app">
     <header class="top">
       <h1>oldmoney</h1>
-      <span class="dim tagline">老板指挥 AI 员工的群聊调度台</span>
+      <span class="dim tagline">管理 AI 员工的群聊调度台</span>
       <span class="spacer" />
       <nav class="tabs" aria-label="页面切换">
         <button
