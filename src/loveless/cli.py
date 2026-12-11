@@ -21,13 +21,16 @@
 
 from __future__ import annotations
 
+import asyncio
 import os
+import signal
 import subprocess
 import sys
 import time
+from contextlib import suppress
 from pathlib import Path
 from shutil import which
-from typing import Any
+from typing import Any, Callable
 
 import click
 
@@ -107,16 +110,20 @@ def _start_vite(fe: Path, logs: Path, env: dict[str, str] | None = None) -> subp
         return None
 
 
-def _wait_api_ready(server: Any, th: Any, timeout_s: float = 10.0) -> bool:
-    """盯 uvicorn 线程直到就绪；线程死了/超时仍未就绪都判 False。
+async def _wait_api_started(server: Any, *, died: Callable[[], bool], timeout_s: float = 10.0) -> bool:
+    """盯 uvicorn serve 任务直到就绪；died()（serve 任务已死/超时）判 False。
 
-    uvicorn 在非主线程里绑定失败只会 sys.exit 掉那个线程，杀不死进程——
-    主线程不盯就会「全部就绪」地跑一个没有 API 的空壳（撞端口双开最常见）。
+    uvicorn 在 serve 协程里绑定失败会 sys.exit(STARTUP_FAILURE)——SystemExit 从任务里
+    抛出会炸掉整个 asyncio.run，所以 _serve() 把它吞掉；任务正常结束且 started 恒 False，
+    died() 为 True 就是「绑不上」。主循环不盯就会「全部就绪」地跑一个没有 API 的空壳
+    （撞端口双开最常见）。
     """
     deadline = time.monotonic() + timeout_s
-    while not server.started and th.is_alive() and time.monotonic() < deadline:
-        time.sleep(0.05)
-    return bool(server.started)
+    while not server.started:
+        if died() or time.monotonic() >= deadline:
+            return False
+        await asyncio.sleep(0.05)
+    return True
 
 
 @click.group(context_settings=HELP_OPTION_NAMES)
@@ -136,68 +143,101 @@ def cli() -> None:
 def up(no_front: bool) -> None:
     """一键起全部：调度器 + FastAPI（同一进程）+ 前端 vite。Ctrl+C 全收。
 
-    调度器和 API 合在一个进程里跑（API 线程内嵌 supervisor 主循环），
-    共用同一份 SQLite，起停都省事。
+    调度器和 API 合在一个进程、同一个事件循环里跑（uvicorn serve 与
+    supervisor 舰队都是循环上的任务），共用同一份 SQLite，起停都省事。
     """
-    import threading
-
     config.ensure_dirs()
-    logs = config.LOG_DIR / "up"
-    procs: list[subprocess.Popen] = []
-    stop = threading.Event()
-
-    from .runtime import supervisor
-    fleet = supervisor.Fleet()
-    th = threading.Thread(target=fleet.run, daemon=True, name="supervisor")
-    th.start()
-    click.echo("✓ 调度器已启动（每个组合一个调度线程，心跳/接力/补跑工作中）")
-
-    import uvicorn
-
-    uconf = uvicorn.Config(APP_REF, host=config.HOST, port=config.PORT,
-                           log_level="warning")
-    server = uvicorn.Server(uconf)
-    th2 = threading.Thread(target=server.run, daemon=True, name="api")
-    th2.start()
-    # 绑定失败必须当场报错退出（fail-fast）：uvicorn 在 api 线程里 sys.exit 只死线程不杀进程。
-    if not _wait_api_ready(server, th2):
-        if th2.is_alive():
-            click.echo(f"✗ FastAPI 十秒未就绪（{config.HOST}:{config.PORT}），放弃启动", err=True)
-        else:
-            click.echo(f"✗ FastAPI 绑不上 {config.HOST}:{config.PORT}"
-                       f"——多半已有一个 loveless 在跑：先停旧的，或换 LOVELESS_PORT 再起", err=True)
-        fleet.shutdown()
-        raise SystemExit(1)
-    click.echo(f"✓ FastAPI: http://{config.HOST}:{config.PORT}  (接口文档 /api/docs)")
-
-    vite = None
-    fe = config.FRONTEND_DIR
-    if fe.is_dir() and not no_front:
-        vite = _start_vite(fe, logs)
-        if vite:
-            procs.append(vite)
-            click.echo(f"✓ 前端启动中 → http://localhost:{config.FRONTEND_PORT}  (日志 .loveless/logs/up/vite.log)")
-    else:
-        click.echo("· 未起前端（src/oldmoney/ 缺失或 --no-front）；后端 API 仍可用")
-
-    click.echo("\n全部就绪。Ctrl+C 退出（会一并收掉前端）。\n")
     try:
-        while not stop.is_set():
+        asyncio.run(_up_amain(no_front))
+    except KeyboardInterrupt:
+        # 处理器安装前的早期窗口才会走到；「正在停止……」由 _up_amain 的 finally 打过
+        pass
+
+
+async def _up_amain(no_front: bool) -> None:
+    import uvicorn
+    from .runtime import supervisor
+
+    fleet = supervisor.Fleet()
+    server = uvicorn.Server(uvicorn.Config(APP_REF, host=config.HOST, port=config.PORT,
+                                           log_level="warning"))
+    procs: list[subprocess.Popen] = []
+    vite: subprocess.Popen | None = None
+    stop_evt = asyncio.Event()
+    fail_fast = False                   # 绑不上端口的 fail-fast：teardown 不打「正在停止」（parity）
+    prev_sigint = signal.getsignal(signal.SIGINT)
+    loop = asyncio.get_running_loop()
+
+    def _watch_failed(task: asyncio.Task) -> None:
+        """调度器/API 任务挂了一行报错可诊断，不退出（与旧版线程死掉只报不退一致）。"""
+        if task.cancelled():
+            return                          # asyncio.run 收尾的取消不是故障，别当异常报
+        exc = task.exception()
+        if exc is not None and not isinstance(exc, SystemExit):
+            click.echo(f"✗ {task.get_name()} 已退出：{type(exc).__name__}: {exc}", err=True)
+
+    async def _serve() -> None:
+        try:
+            await server.serve()
+        except SystemExit:
+            pass                          # 绑定失败信号 = started False + 任务已结束；这里确定性吸收
+
+    try:
+        fleet_task = asyncio.create_task(fleet.run(), name="supervisor")
+        fleet_task.add_done_callback(_watch_failed)
+        click.echo("✓ 调度器已启动（每个组合一个调度任务，心跳/接力/补跑工作中）")
+        api_task = asyncio.create_task(_serve(), name="api")
+        api_task.add_done_callback(_watch_failed)
+        # 绑定失败必须当场报错退出（fail-fast）：uvicorn 在 serve 协程里 sys.exit
+        # 只死任务不杀进程，主循环不盯就是「全部就绪」的空壳（撞端口双开最常见）。
+        if not await _wait_api_started(server, died=api_task.done, timeout_s=10.0):
+            if not api_task.done():
+                click.echo(f"✗ FastAPI 十秒未就绪（{config.HOST}:{config.PORT}），放弃启动", err=True)
+            else:
+                click.echo(f"✗ FastAPI 绑不上 {config.HOST}:{config.PORT}"
+                           f"——多半已有一个 loveless 在跑：先停旧的，或换 LOVELESS_PORT 再起", err=True)
+                with suppress(Exception):
+                    api_task.exception()       # 确定性取回异常，别留给 GC 报
+            fail_fast = True
+            raise SystemExit(1)                # finally 收尾；exit code 1 走 main() 的 SystemExit 映射
+        click.echo(f"✓ FastAPI: http://{config.HOST}:{config.PORT}  (接口文档 /api/docs)")
+        # uvicorn 的 capture_signals 在 serve() 进入点同步装 SIGINT 处理（主线程）；
+        # _wait_api_started 的轮询睡眠已让 serve() 跑过入口，此刻覆盖是确定性的。
+        # 我们的处理器把 Ctrl+C 变成优雅收尾（uvicorn 自己的会等 SSE 流，永远等不到）。
+        signal.signal(signal.SIGINT, lambda *_: loop.call_soon_threadsafe(stop_evt.set))
+        fe = config.FRONTEND_DIR
+        if fe.is_dir() and not no_front:
+            vite = _start_vite(fe, config.LOG_DIR / "up")
+            if vite:
+                procs.append(vite)
+                click.echo(f"✓ 前端启动中 → http://localhost:{config.FRONTEND_PORT}  (日志 .loveless/logs/up/vite.log)")
+        else:
+            click.echo("· 未起前端（src/oldmoney/ 缺失或 --no-front）；后端 API 仍可用")
+
+        click.echo("\n全部就绪。Ctrl+C 退出（会一并收掉前端）。\n")
+        while not stop_evt.is_set():
             if vite and vite.poll() is not None:
                 click.echo("前端进程退出，详见 .loveless/logs/up/vite.log（后端与调度器继续运行）")
                 procs.remove(vite)
                 vite = None
-            stop.wait(2)
-    except KeyboardInterrupt:
-        click.echo("\n正在停止……")
+            try:
+                await asyncio.wait_for(stop_evt.wait(), timeout=2.0)
+            except TimeoutError:
+                pass
     finally:
-        # 停调度器 + 杀在场 claude 子进程 + 取消排队轮次，全程不等待——
-        # 在场轮次因子进程被杀瞬间收尾（消息未丢，重启自动补跑）。
-        fleet.shutdown()
-        server.should_exit = True
-        for p in procs:
-            worker.kill_tree(p)        # vite 会拉 esbuild 孙进程，terminate 只杀一层
-        click.echo("✓ 已全部停止")
+        try:
+            if not fail_fast:
+                click.echo("\n正在停止……")
+            # 停调度器 + 杀在场 claude 子进程 + 让排队轮次自动短路，全程不等待——
+            # 在场轮次因子进程被杀瞬间收尾（消息未丢，重启自动补跑）。
+            fleet.shutdown()
+            server.should_exit = True          # 协作式 uvicorn 停机；不等待
+            for p in procs:
+                worker.kill_tree(p)            # vite 会拉 esbuild 孙进程，terminate 只杀一层
+            click.echo("✓ 已全部停止")
+        except KeyboardInterrupt:
+            pass                               # 收尾中再按 Ctrl+C：不中断清场
+        signal.signal(signal.SIGINT, prev_sigint)   # 最后一步才还原
 
 
 @cli.command(context_settings=HELP_OPTION_NAMES)

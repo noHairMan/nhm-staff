@@ -32,7 +32,6 @@ from loveless.tests.harness import (
     _drain,
     _drop_meta,
     _env,
-    _fake_proc,
     _forge_column_text,
     _forge_legacy_roles_table,
     _has_role,

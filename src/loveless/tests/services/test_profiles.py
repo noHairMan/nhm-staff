@@ -32,7 +32,7 @@ from loveless.tests.harness import (
     _drain,
     _drop_meta,
     _env,
-    _fake_proc,
+    _fake_turn,
     _forge_column_text,
     _forge_legacy_roles_table,
     _has_role,
@@ -351,7 +351,7 @@ def t_role_follows_selected_profile() -> None:
 
 
 def t_worker_args_use_effective_llm() -> None:
-    """worker 拼的命令行与环境吃解析后的配置：model 非空才注入 --model，网关按生效值注入。"""
+    """worker 拼的 options 与环境吃解析后的配置：model 非空才注入 --model，网关按生效值注入。"""
     _wipe_profiles()
     from loveless.runtime import worker
 
@@ -359,26 +359,46 @@ def t_worker_args_use_effective_llm() -> None:
     bare = _role(name="bare", model="", effort="")
     eff_bare = settings.effective_llm(bare)
     assert eff_bare.model == "", eff_bare
-    args_bare = worker._build_args(bare, eff_bare, [], "")
-    assert "--model" not in args_bare, args_bare
+    opts_bare = worker._build_options(bare, eff_bare, [], "", {}, "claude")
+    assert opts_bare.model is None, opts_bare
 
     p = settings.create({"name": "主力", "model": "SYS-MODEL-9", "effort": "high",
                          "base_url": "https://sysgw.test", "auth_token": FAKE_TOKEN})
     assert p.is_default is True, "库里第一条必须自动成为默认"
     role = _role(name="dev", model="", effort="")
-    args = worker._build_args(role, settings.effective_llm(role), [], "")
-    assert args[args.index("--model") + 1] == "SYS-MODEL-9", args
-    assert args[args.index("--effort") + 1] == "high", args
-    assert "--permission-mode" not in args or \
-        args[args.index("--permission-mode") + 1] == "acceptEdits", args
+    opts = worker._build_options(role, settings.effective_llm(role), [], "", {}, "claude")
+    assert opts.model == "SYS-MODEL-9", opts.model
+    assert opts.effort == "high", opts.effort
+    assert opts.permission_mode == "acceptEdits", opts.permission_mode
     env = runtime_env(settings.resolved_role(role), {"PATH": "/usr/bin"})
     assert env["ANTHROPIC_BASE_URL"] == "https://sysgw.test", env
     assert env["ANTHROPIC_AUTH_TOKEN"] == FAKE_TOKEN, env
+
+    # --resume 只在存过会话时带上；mcp / plugin 按存在性映射成 SDK 的对应选项。
+    # config.ROOT 在 _isolate 里没被重绑：不套 _stub 的话文件会写进真实仓库根。
+    with _stub(config, "ROOT", harness._TMP_ROOT):
+        mcp_file = harness._TMP_ROOT / "mcp-test.json"
+        mcp_file.write_text("{}", encoding="utf-8")
+        plugin_dir = harness._TMP_ROOT / "plug-test"
+        plugin_dir.mkdir(exist_ok=True)
+        (plugin_dir / "keep.txt").write_text("", encoding="utf-8")
+        ghost_dir = harness._TMP_ROOT / "plug-ghost"          # 目录不存在 → 不进 plugins
+        opts2 = worker._build_options(role, settings.effective_llm(role), [], "sid-x", {},
+                                      "claude")
+        assert opts2.resume == "sid-x", opts2.resume
+        bare_role = _role(name="bare2", model="", effort="", mcp_config="mcp-test.json",
+                          plugin_dirs=["plug-test", "plug-ghost"])
+        opts3 = worker._build_options(bare_role, settings.effective_llm(bare_role), [], "", {},
+                                      "claude")
+        assert opts3.resume is None, opts3.resume
+        assert opts3.mcp_servers == str(mcp_file), opts3.mcp_servers
+        assert opts3.strict_mcp_config is True, opts3.strict_mcp_config
+        assert opts3.plugins == [{"type": "local", "path": str(plugin_dir)}], opts3.plugins
     _wipe_profiles()
 
 
 
-def t_worker_failure_masks_effective_secrets() -> None:
+async def t_worker_failure_masks_effective_secrets() -> None:
     """失败播报/turns.error 的脱敏名单必须含**生效**密钥：角色留空 + 配置密钥回显时不许漏原文。
 
     角色密钥留空时它的生效密钥来自所选的大模型配置（只存在库里，不在进程环境），
@@ -389,13 +409,17 @@ def t_worker_failure_masks_effective_secrets() -> None:
     settings.create({"name": "网关", "base_url": "https://sysgw.test", "auth_token": FAKE_TOKEN})
     roles.save(_role(name="dev", model="", effort=""))        # 密钥留空 = 跟随配置
     bus.post(config.ROOM, "管理员", "开工", "msg", {"human": True})
-    err_body = json.dumps({"type": "result", "is_error": True, "session_id": "s1",
-                           "result": f"upstream rejected credential {FAKE_TOKEN}"})
-    proc = subprocess.CompletedProcess(args=[], returncode=0, stdout=err_body, stderr="")
+
+    async def _noop_slot() -> None:
+        return None
+
+    async def _fake_error(*a, **k):
+        return _fake_turn(payload={"type": "result", "is_error": True, "session_id": "s1",
+                                   "result": f"upstream rejected credential {FAKE_TOKEN}"})
     with _stub(config, "RETRIES", 1), _stub(config, "MIN_CALL_INTERVAL", 0.0), \
-         _stub(worker, "_wait_slot", lambda: None), \
-         _stub(worker, "_run_claude", lambda *a, **k: proc):
-        res = worker.run_turn(roles.load("dev"), config.ROOM, ["dev"], "测试")
+         _stub(worker, "_wait_slot", _noop_slot), \
+         _stub(worker, "_run_claude", _fake_error):
+        res = await worker.run_turn(roles.load("dev"), config.ROOM, ["dev"], "测试")
     assert res["state"] == "failed", res
     msgs = [m.body for m in bus.history(config.ROOM, limit=10)]
     blob = " | ".join(msgs)

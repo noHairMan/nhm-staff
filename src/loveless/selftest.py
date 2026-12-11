@@ -9,7 +9,9 @@ M10 起拆薄：用例本体按被测对象镜像分置 src/loveless/tests/（�
 
 from __future__ import annotations
 
+import asyncio
 import importlib
+import inspect
 import pkgutil
 import tempfile
 import traceback
@@ -61,7 +63,9 @@ def main() -> int:
             for name, fn in tests:
                 try:
                     _reset_state()
-                    fn()
+                    result = fn()
+                    if inspect.iscoroutine(result):
+                        asyncio.run(result)      # 每条 async 用例一条全新 loop，杜绝跨用例 loop 绑定
                 except Exception:
                     failed.append(name)
                     print(f"FAIL {name}")

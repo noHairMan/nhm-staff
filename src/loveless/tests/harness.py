@@ -1,4 +1,4 @@
-"""公共夹具（M10 自 selftest.py 逐字搬出）：隔离/打桩/环境/假进程/TestClient/
+"""公共夹具（M10 自 selftest.py 逐字搬出）：隔离/打桩/环境/假轮次结果/TestClient/
 库层探针帮手/换库 swap_db/TS 接口解析。用例树按被测对象镜像源码树，夹具只此一份；
 _TMP_ROOT 由 _isolate 在 runner 开局重绑——测试里要读它请走 harness._TMP_ROOT。"""
 
@@ -268,12 +268,16 @@ def _no_throttle():
 
 
 
-def _fake_proc(payload=None, *, raw="", returncode=0, stderr=""):
-    """造一个假的 claude 子进程结果：worker 只吃 stdout/stderr/returncode 三样。"""
-    import types
+def _fake_turn(payload=None, *, raw="", returncode=0, stderr=""):
+    """造一个假的 _run_claude 结果：run_turn 只吃 CompletedTurn 的四样。
+
+    _fake_proc 的条件判断逐字搬来：payload=None 绝不许吐出字符串 "null"——
+    money-contract 的假货靠空 stdout 落进解析失败的文案。
+    """
+    from loveless.runtime import worker
 
     out = raw if raw else (json.dumps(payload, ensure_ascii=False) if payload is not None else "")
-    return types.SimpleNamespace(stdout=out, stderr=stderr, returncode=returncode)
+    return worker.CompletedTurn(stdout=out, stderr=stderr, returncode=returncode, data=payload)
 
 
 

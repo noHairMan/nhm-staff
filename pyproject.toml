@@ -4,6 +4,7 @@ version = "0.1.0"
 description = "24/7 自主工作的 AI 员工群聊平台（驱动现成的 claude CLI）"
 requires-python = ">=3.14"
 dependencies = [
+    "claude-agent-sdk>=0.2.191",
     "click>=8.1",
     "fastapi>=0.115",
     "sqlalchemy>=2.0.36",

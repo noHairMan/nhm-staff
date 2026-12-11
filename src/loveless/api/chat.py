@@ -46,16 +46,21 @@ def get_messages(after: str | None = None,
 
 @router.get("/api/stream")
 async def stream(room: str | None = Query(None)) -> StreamingResponse:
-    """SSE：新消息即时推送，前端比长轮询省事。切组合 = 重开一条流（room 参数）。"""
-    r = _room(room)
+    """SSE：新消息即时推送，前端比长轮询省事。切组合 = 重开一条流（room 参数）。
+
+    bus 是同步 SQLite（全进程一把 RLock），在事件循环上直调会卡住所有流——
+    每次查询都经 asyncio.to_thread 下放线程；帧格式/节奏与 2 进程部署（api/dev
+    模式下调度器在别的进程，DB 是唯一通道）的兼容性保持不变。
+    """
+    r = await asyncio.to_thread(_room, room)
 
     async def gen():
-        seen = bus.last_id(r)
+        seen = await asyncio.to_thread(bus.last_id, r)
         hello = SseHello(latest=seen, room=r).model_dump_json()
         yield f"event: hello\ndata: {hello}\n\n"
         while True:
             await asyncio.sleep(0.7)
-            new = bus.since(r, seen, limit=200)
+            new = await asyncio.to_thread(bus.since, r, seen, limit=200)
             for m in new:
                 seen = m.id
                 yield f"event: msg\ndata: {m.model_dump_json()}\n\n"

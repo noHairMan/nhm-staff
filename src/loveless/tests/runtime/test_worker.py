@@ -32,7 +32,7 @@ from loveless.tests.harness import (
     _drain,
     _drop_meta,
     _env,
-    _fake_proc,
+    _fake_turn,
     _forge_column_text,
     _forge_legacy_roles_table,
     _has_role,
@@ -116,7 +116,7 @@ def t_build_prompt_lists_only_new_messages() -> None:
 
 
 
-def t_run_turn_advances_cursor_only_on_success() -> None:
+async def t_run_turn_advances_cursor_only_on_success() -> None:
     """本模块最关键的一条契约：成功才推进水位，失败必须原地不动，否则消息会被永久吞掉。
 
     worker.run_turn 之前完全没有覆盖——把推进游标那行删掉、或者失败也推进，自检都全绿。
@@ -126,10 +126,11 @@ def t_run_turn_advances_cursor_only_on_success() -> None:
     roles.save(_role(name="dev"))
     m1 = bus.post_human("干活", mentions=["dev"])
     with _no_throttle():
-        ok = _fake_proc({"type": "result", "result": "收到，@qa 接手", "session_id": "sid-9",
-                         "total_cost_usd": 0.5})
-        with _stub(worker, "_run_claude", lambda *a, **k: ok):
-            res = worker.run_turn(roles.get("dev"), config.ROOM, ["dev", "qa"], "管理员发言")
+        async def _fake(*a, **k):
+            return _fake_turn({"type": "result", "result": "收到，@qa 接手", "session_id": "sid-9",
+                               "total_cost_usd": 0.5})
+        with _stub(worker, "_run_claude", _fake):
+            res = await worker.run_turn(roles.get("dev"), config.ROOM, ["dev", "qa"], "管理员发言")
     assert res["state"] == "done" and res["reply"] == "收到，@qa 接手", res
     assert res["mentions"] == ["qa"] and res["session_id"] == "sid-9"
     assert bus.get_cursor(config.ROOM, "dev") == m1.id, "成功后水位没推进，下一轮会重复烧钱"
@@ -141,20 +142,20 @@ def t_run_turn_advances_cursor_only_on_success() -> None:
 
     # 失败（解析不出结果 + 429 字样）：水位不动、轮次落 failed、群里报 error
     bus.set_cursor(config.ROOM, "dev", "")
-    bad = _fake_proc(raw="", returncode=1, stderr="HTTP 429 rate limit")
+    async def _fake_bad(*a, **k):
+        return _fake_turn(raw="", returncode=1, stderr="HTTP 429 rate limit")
     with db.tx() as s:
         s.execute(sa_delete(models.CursorRow))
     with _no_throttle():
-        res2 = None
-        with _stub(worker, "_run_claude", lambda *a, **k: bad):
-            res2 = worker.run_turn(roles.get("dev"), config.ROOM, ["dev", "qa"], "管理员发言")
+        with _stub(worker, "_run_claude", _fake_bad):
+            res2 = await worker.run_turn(roles.get("dev"), config.ROOM, ["dev", "qa"], "管理员发言")
     assert res2["state"] == "failed" and "429" in res2["error"], res2
     assert bus.get_cursor(config.ROOM, "dev") is None, "失败也把水位推进了，这条消息就再也读不到了"
     assert bus.since(config.ROOM, None)[-1].kind == "error", "失败要在群里看得见"
 
 
 
-def t_run_turn_without_new_messages_is_free() -> None:
+async def t_run_turn_without_new_messages_is_free() -> None:
     """没新未读就直接返回 idle：不建轮次、不起子进程、不烧配额。"""
     from loveless.runtime import worker
 
@@ -162,49 +163,56 @@ def t_run_turn_without_new_messages_is_free() -> None:
     bus.post_human("干活", mentions=["dev"])
     bus.set_cursor(config.ROOM, "dev", bus.last_id(config.ROOM))
     calls = []
-    with _stub(worker, "_run_claude", lambda *a, **k: calls.append(1) or _fake_proc()):
-        res = worker.run_turn(roles.get("dev"), config.ROOM, ["dev"], "管理员发言")
+    async def _fake(*a, **k):
+        calls.append(1)
+        return _fake_turn()
+    with _stub(worker, "_run_claude", _fake):
+        res = await worker.run_turn(roles.get("dev"), config.ROOM, ["dev"], "管理员发言")
     assert res["state"] == "idle" and calls == [], (res, calls)
     assert bus.running_turns(config.ROOM) == []
 
 
 
-def t_request_stop_aborts_turn_without_broadcast() -> None:
+async def t_request_stop_aborts_turn_without_broadcast() -> None:
     """退出契约（Ctrl+C 卡「正在停止」的回归位）：request_stop 后轮次必须立刻收场。
 
     不起新调用、不睡退避重试、不往群里广播；游标不动，消息未丢，重启自动补跑。
-    变异点：worker 若还往线程池外起新子进程、或停机了还广播失败，本条必 FAIL。
+    变异点：worker 若还往循环外起新子进程、或停机了还广播失败，本条必 FAIL。
     """
     from loveless.runtime import worker
 
     roles.save(_role(name="dev"))
     bus.post_human("干活", mentions=["dev"])
     before = bus.last_id(config.ROOM)
-    bad = _fake_proc(raw="", returncode=1, stderr="HTTP 429 rate limit")
+    async def _fake_bad(*a, **k):
+        return _fake_turn(raw="", returncode=1, stderr="HTTP 429 rate limit")
     calls: list[int] = []
 
     # 场景一：停机位已置上（排队里的轮次直接短路）——一次调用都不许起
     worker._stop.set()
     try:
+        async def _fake_record(*a, **k):
+            calls.append(1)
+            return _fake_turn(raw="", returncode=1, stderr="HTTP 429 rate limit")
         with _no_throttle(), _stub(config, "RETRIES", 3), \
-             _stub(worker, "_run_claude", lambda *a, **k: calls.append(1) or bad):
-            res = worker.run_turn(roles.get("dev"), config.ROOM, ["dev"], "管理员发言")
+             _stub(worker, "_run_claude", _fake_record):
+            res = await worker.run_turn(roles.get("dev"), config.ROOM, ["dev"], "管理员发言")
         assert calls == [], calls
         assert res["state"] == "failed" and "进程退出" in res["error"], res
 
-        # 场景二：调用中途被叫停（request_stop 杀掉 claude 后 communicate 返回）——
+        # 场景二：调用中途被叫停（request_stop 杀掉 claude 后消费流返回）——
         # 429 本该重试，但停机位在就不许再起下一次，也不许往群里广播失败
         calls.clear()
         worker._stop.clear()               # 先清掉场景一的停机位，停机发生在调用之中
 
-        def _killed_midway(*a, **k):
+        async def _killed_midway(*a, **k):
             calls.append(1)                    # 证明确实起过这一次调用
             worker._stop.set()
-            return bad
+            return _fake_turn(raw="", returncode=1, stderr="HTTP 429 rate limit")
 
         with _no_throttle(), _stub(config, "RETRIES", 3), \
              _stub(worker, "_run_claude", _killed_midway):
-            res2 = worker.run_turn(roles.get("dev"), config.ROOM, ["dev"], "管理员发言")
+            res2 = await worker.run_turn(roles.get("dev"), config.ROOM, ["dev"], "管理员发言")
         assert calls == [1], calls
         assert res2["state"] == "failed", res2
 
@@ -213,13 +221,13 @@ def t_request_stop_aborts_turn_without_broadcast() -> None:
         calls.clear()
         worker._stop.clear()
 
-        def _stop_while_parked():
+        async def _stop_while_parked():
             worker._stop.set()          # 模拟：睡在节流里的那几秒里 Ctrl+C 到了
 
         with _no_throttle(), _stub(config, "RETRIES", 3), \
              _stub(worker, "_wait_slot", _stop_while_parked), \
-             _stub(worker, "_run_claude", lambda *a, **k: calls.append(1) or bad):
-            res3 = worker.run_turn(roles.get("dev"), config.ROOM, ["dev"], "管理员发言")
+             _stub(worker, "_run_claude", _fake_record):
+            res3 = await worker.run_turn(roles.get("dev"), config.ROOM, ["dev"], "管理员发言")
         assert calls == [], calls
         assert res3["state"] == "failed" and "进程退出" in res3["error"], res3
     finally:
@@ -229,7 +237,7 @@ def t_request_stop_aborts_turn_without_broadcast() -> None:
 
 
 
-def t_worker_session_files_are_per_room() -> None:
+async def t_worker_session_files_are_per_room() -> None:
     """同一角色进多个组合，claude 会话必须按 (房间, 角色) 分家——
     共用一个 session 会把 A 组的对话上下文漏进 B 组。"""
     from loveless.runtime import worker
@@ -237,10 +245,12 @@ def t_worker_session_files_are_per_room() -> None:
     roles.save(_role(name="dev"))
     for room in ("main", "lab"):
         bus.post_human(f"开工-{room}", room=room)
-    ok = _fake_proc({"type": "result", "result": "收到", "session_id": "sid-lab",
-                     "total_cost_usd": 0.0})
-    with _no_throttle(), _stub(worker, "_run_claude", lambda *a, **k: ok):
-        res = worker.run_turn(roles.get("dev"), "lab", ["dev"], "管理员发言")
+
+    async def _fake(*a, **k):
+        return _fake_turn({"type": "result", "result": "收到", "session_id": "sid-lab",
+                           "total_cost_usd": 0.0})
+    with _no_throttle(), _stub(worker, "_run_claude", _fake):
+        res = await worker.run_turn(roles.get("dev"), "lab", ["dev"], "管理员发言")
     assert res["session_id"] == "sid-lab" and res["state"] == "done", res
     lab_file = config.DATA_DIR / "session_lab_dev.txt"
     assert lab_file.is_file() and lab_file.read_text(encoding="utf-8") == "sid-lab"
