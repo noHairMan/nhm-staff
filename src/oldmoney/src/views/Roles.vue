@@ -3,9 +3,8 @@ import { computed, nextTick, onBeforeUnmount, onMounted, ref } from 'vue'
 import { api } from '../api/client'
 import type { LLMProfilePatch, LLMProfilePublic, ProbeResult, Role, RolePatch } from '../types'
 
-// 模型/思考强度只是「常用提示」，不是枚举：角色现在可以对接自己的网关，
-// 模型名由网关侧定义，所以用 input + datalist，别把可选项写死成唯一答案。
-const MODEL_PRESETS = ['Fast', 'Efficient', 'Ultimate', 'Auto', 'Cantus']
+// 模型名不内置任何可选项：角色对接自己的网关，模型名由网关侧定义，一律手填。
+// 思考强度是 API 的固定枚举，给候选只是方便输入。
 const EFFORT_PRESETS = ['low', 'medium', 'high', 'xhigh']
 
 const STAGE_TEXT: Record<string, string> = {
@@ -676,9 +675,8 @@ onBeforeUnmount(() => {
         </div>
         <p v-if="!profiles.length" class="note">还没有任何配置：点右上角「新建配置」建一条给角色选；不建也行，
           角色留空网关字段就直接用 <code>claude</code> 自己已有的配置。</p>
-        <!-- 预设下拉放配置卡片里（它永远在 DOM）：放编辑抽屉内的话，抽屉一关，
-             配置表单的 model/effort 输入就丢了 datalist -->
-        <datalist id="model-presets"><option v-for="m in MODEL_PRESETS" :key="m" :value="m" /></datalist>
+        <!-- 思考强度候选下拉放配置卡片里（它永远在 DOM）：放编辑抽屉内的话，抽屉一关，
+             配置表单的 effort 输入就丢了 datalist -->
         <datalist id="effort-presets"><option v-for="m in EFFORT_PRESETS" :key="m" :value="m" /></datalist>
       </section>
 
@@ -732,8 +730,8 @@ onBeforeUnmount(() => {
           </div>
           <div class="field">
             <label>模型（可留空）</label>
-            <input v-model="pfForm.model" list="model-presets" @input="pfDirty.model = true"
-                   placeholder="Fast / claude-sonnet-4-5" />
+            <input v-model="pfForm.model" @input="pfDirty.model = true"
+                   placeholder="如 claude-sonnet-4-5 或网关侧别名" />
           </div>
         </div>
         <div class="two">
@@ -826,7 +824,7 @@ onBeforeUnmount(() => {
         <div class="two">
           <div class="field">
             <label>模型（可自填网关侧的名字）</label>
-            <input v-model="editing.model" list="model-presets"
+            <input v-model="editing.model"
                    :placeholder="editingProfile?.model ? `留空跟随所选配置（当前 ${editingProfile.model}）` : '留空跟随所选配置'" />
           </div>
           <div class="field">
